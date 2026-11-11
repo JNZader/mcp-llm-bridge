@@ -178,9 +178,10 @@ export async function execCliAsync(
     maxBuffer?: number;
     env?: Record<string, string>;
     signal?: AbortSignal;
+    cwd?: string;
   } = {},
 ): Promise<{ stdout: string; stderr: string }> {
-  const { input, timeout = DEFAULT_CLI_TIMEOUT, maxBuffer = DEFAULT_MAX_BUFFER, env, signal } = options;
+  const { input, timeout = DEFAULT_CLI_TIMEOUT, maxBuffer = DEFAULT_MAX_BUFFER, env, signal, cwd } = options;
 
   if (!Number.isSafeInteger(timeout) || timeout < 0) {
     throw new RangeError('CLI timeout must be a non-negative safe integer');
@@ -236,6 +237,7 @@ export async function execCliAsync(
         env: env ?? process.env as Record<string, string>,
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
+        cwd,
       });
     } catch (error) {
       recordProcessError(error instanceof Error ? error : new Error(String(error)));
