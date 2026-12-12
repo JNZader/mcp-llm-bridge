@@ -1,0 +1,14 @@
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true
+  protobufjs: true
+  sharp: true
+overrides:
+  fast-uri: 3.1.6
+  ip-address: 10.7.2
+  path-to-regexp: 8.4.2
+  picomatch: 4.0.4
+  protobufjs: 7.6.1
+  sharp: 0.35.4
+  "@grpc/grpc-js": 1.14.4
+  "@opentelemetry/propagator-jaeger": 2.9.0
