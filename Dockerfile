@@ -1,10 +1,10 @@
 # ── Stage 1: Build dashboard ─────────────────────────────
 FROM node:22-slim AS dashboard-build
 
-RUN corepack enable && corepack prepare pnpm@9 --activate
+RUN corepack enable && corepack prepare pnpm@12 --activate
 
 WORKDIR /dashboard
-COPY dashboard/package.json dashboard/pnpm-lock.yaml ./
+COPY dashboard/package.json dashboard/pnpm-lock.yaml dashboard/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY dashboard/ .
@@ -19,7 +19,7 @@ ARG CACHE_BUST=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl && rm -rf /var/lib/apt/lists/*
 
-RUN corepack enable && corepack prepare pnpm@9 --activate
+RUN corepack enable && corepack prepare pnpm@12 --activate
 
 # Install OpenCode CLI (direct binary — install script fails in slim containers)
 ARG OPENCODE_VERSION=1.2.27
@@ -47,7 +47,7 @@ RUN npm install -g \
     (which copilot || echo "WARNING: copilot not installed")
 
 WORKDIR /app
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --prod=false
 
 COPY --chown=node:node . .

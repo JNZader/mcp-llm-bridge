@@ -113,21 +113,29 @@ describe('OpenCode temporary auth directory ownership', () => {
       const generate = () => adapter.generate({ prompt: 'prompt' });
       const generateWith = (request: Parameters<typeof adapter.generate>[0]) => adapter.generate(request);
 
-      reset({});
+      reset({ root: '/memory/isolated' });
       const absentAuth = generate();
       assert.equal(children.length, 1);
+      assert.deepEqual(calls.mkdtemp, [[join(tmpdir(), 'opencode-isolated-')]]);
+      assert.deepEqual(calls.mkdir, [['/memory/isolated/opencode', { recursive: true, mode: 0o700 }]]);
+      assert.equal(calls.write.length, 1);
+      assert.equal(calls.write[0]?.[0], '/memory/isolated/opencode/opencode.json');
+      assert.deepEqual(calls.exec[0]?.[1], [
+        'run', '--model', 'opencode/big-pickle', '--standalone', '--format', 'json',
+      ]);
+      const isolatedEnv = calls.exec[0]?.[2] as { env: Record<string, string>; cwd?: string };
+      assert.equal(isolatedEnv.cwd, '/memory/isolated');
+      assert.equal(isolatedEnv.env.HOME, '/memory/isolated');
+      assert.equal(isolatedEnv.env.XDG_CONFIG_HOME, '/memory/isolated');
+      assert.equal(isolatedEnv.env.XDG_DATA_HOME, '/memory/isolated');
       complete(children[0]!);
       assert.equal((await settle(() => absentAuth)).status, 'fulfilled');
-      assert.equal(calls.mkdtemp.length, 0);
-      assert.equal(calls.mkdir.length, 0);
-      assert.equal(calls.write.length, 0);
-      assert.equal(calls.remove.length, 0);
-      assert.equal((calls.exec[0]?.[2] as { env: Record<string, string> }).env.XDG_DATA_HOME, 'inherited-data-home');
+      assert.deepEqual(calls.remove, [['/memory/isolated', { recursive: true, force: true }]]);
 
       reset({ root: '/memory/no-tools' });
       const strictNoTools = generateWith({ prompt: 'strict prompt', model: 'fixture/model', tools: 'none' });
       assert.deepEqual(calls.exec[0]?.[1], [
-        'run', '--model', 'fixture/model', '--agent', 'gate1-no-tools', '--pure', '--dir', '/memory/no-tools', '--format', 'json',
+        'run', '--model', 'fixture/model', '--agent', 'gate1-no-tools', '--standalone', '--format', 'json',
       ]);
       const config = JSON.parse(calls.write[0]?.[1] as string) as Record<string, any>;
       assert.deepEqual(config.tools, { '*': false });
@@ -137,15 +145,40 @@ describe('OpenCode temporary auth directory ownership', () => {
       assert.equal(strictResult.status, 'fulfilled');
       assert.equal((strictResult as { status: 'fulfilled'; value: { toolEvidence?: { toolCallCount: number } } }).value.toolEvidence?.toolCallCount, 0);
 
-      reset({ root: '/memory/request-one' }, 'credential-one');
+      reset({ root: '/memory/request-one' }, '{"opencode-go":{"type":"api","key":"vault-key"}}');
       const successfulAuth = generate();
-      assert.deepEqual(calls.mkdtemp, [[join(tmpdir(), 'opencode-auth-')]]);
+      assert.deepEqual(calls.mkdtemp, [[join(tmpdir(), 'opencode-isolated-')]]);
       assert.deepEqual(calls.mkdir, [['/memory/request-one/opencode', { recursive: true, mode: 0o700 }]]);
-      assert.deepEqual(calls.write, [['/memory/request-one/opencode/auth.json', 'credential-one', { mode: 0o600 }]]);
-      assert.equal((calls.exec[0]?.[2] as { env: Record<string, string> }).env.XDG_DATA_HOME, '/memory/request-one');
-      complete(children[0]!);
+      assert.equal(calls.write.length, 1);
+      assert.equal(calls.write[0]?.[0], '/memory/request-one/opencode/opencode.json');
+      // v2.2.6 keeps credentials in a SQLite store: auth.json is seeded via
+      // `auth import --standalone` with the converted vault payload on stdin.
+      assert.deepEqual(calls.exec[0]?.[1], ['auth', 'import', '--standalone']);
+      const importCall = calls.exec[0]?.[2] as { env: Record<string, string>; cwd?: string };
+      assert.equal(importCall.cwd, '/memory/request-one');
+      assert.equal(importCall.env.HOME, '/memory/request-one');
+      assert.deepEqual(JSON.parse(children[0]!.stdinWrites[0] ?? 'undefined-missing'), [
+        {
+          id: 'bridge-opencode-go',
+          integrationID: 'opencode-go',
+          label: 'API key',
+          active: true,
+          value: { type: 'key', key: 'vault-key' },
+        },
+      ]);
+      children[0]!.emitClose(0);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(calls.exec[1]?.[1], [
+        'run', '--model', 'opencode/big-pickle', '--standalone', '--format', 'json',
+      ]);
+      const authEnv = calls.exec[1]?.[2] as { env: Record<string, string> };
+      assert.equal(authEnv.env.HOME, '/memory/request-one');
+      assert.equal(authEnv.env.XDG_DATA_HOME, '/memory/request-one');
+      assert.equal(authEnv.env.XDG_CONFIG_HOME, '/memory/request-one');
+      complete(children[1]!);
       assert.equal((await settle(() => successfulAuth)).status, 'fulfilled');
       assert.deepEqual(calls.remove, [['/memory/request-one', { recursive: true, force: true }]]);
+
 
       reset({ mkdtempError: new Error('allocation failed') }, 'credential-two');
       assert.match(rejectedMessage(await settle(generate)), /allocation failed/);

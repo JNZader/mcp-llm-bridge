@@ -78,12 +78,13 @@ describe('HTTP request cancellation', () => {
         && args[0] === '--version';
       const isOpenCodeRun = command === 'opencode'
         && Array.isArray(args)
-        && args.length === 5
+        && args.length === 6
         && args[0] === 'run'
         && args[1] === '--model'
         && args[2] === 'opencode/big-pickle'
-        && args[3] === '--format'
-        && args[4] === 'json';
+        && args[3] === '--standalone'
+        && args[4] === '--format'
+        && args[5] === 'json';
       if (!isOpenCodeProbe && !isOpenCodeRun) {
         unexpectedExecCalls += 1;
         throw new Error('unexpected child-process invocation');
@@ -94,7 +95,7 @@ describe('HTTP request cancellation', () => {
         queueMicrotask(() => probeChild.emitClose(0));
         return probeChild;
       }
-      invocationSequence.push('opencode run --model opencode/big-pickle --format json');
+      invocationSequence.push('opencode run --model opencode/big-pickle --standalone --format json');
       markChildStarted?.();
       return child;
     };
@@ -180,7 +181,7 @@ describe('HTTP request cancellation', () => {
       assert.equal(unexpectedExecCalls, 0);
       assert.deepEqual(invocationSequence, [
         'opencode --version',
-        'opencode run --model opencode/big-pickle --format json',
+        'opencode run --model opencode/big-pickle --standalone --format json',
       ]);
     } finally {
       request?.destroy();

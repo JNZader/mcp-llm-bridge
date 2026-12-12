@@ -2,8 +2,9 @@
  * OpenCode CLI adapter — wraps `opencode run` command.
  *
  * Uses subscription-based routing through OpenCode's servers.
- * Reads credentials from auth.json stored in the Vault, writing
- * it to a temp directory via XDG_DATA_HOME before invocation.
+ * Reads credentials from auth.json stored in the Vault and injects them into
+ * an isolated HOME/XDG temp tree via `opencode auth import --standalone`
+ * (v2.2.6 no longer reads auth.json files — see generate() for details).
  */
 
 import { mkdirSync, writeFileSync, rmSync, mkdtempSync } from 'node:fs';
@@ -233,10 +234,17 @@ export function extractOpenCodeError(raw: string): string | undefined {
       const event = JSON.parse(line) as Record<string, unknown>;
       if (event['type'] !== 'error') continue;
       const err = event['error'] as Record<string, unknown> | undefined;
-      const name = (err?.['name'] as string | undefined) ?? 'UnknownError';
+      // v2.2.6 error shape: {type, message, status} directly on `error`
+      // (e.g. provider.auth "This API key has expired", provider.free-limit).
+      // Older shape nested them as {name, data: {message, ref}} — keep both.
+      const name = (err?.['name'] as string | undefined)
+        ?? (err?.['type'] as string | undefined)
+        ?? 'UnknownError';
       const data = err?.['data'] as Record<string, unknown> | undefined;
-      const message = (data?.['message'] as string | undefined) ?? 'no message';
-      const ref = data?.['ref'] as string | undefined;
+      const message = (err?.['message'] as string | undefined)
+        ?? (data?.['message'] as string | undefined)
+        ?? 'no message';
+      const ref = (err?.['ref'] ?? data?.['ref']) as string | undefined;
       return sanitizeErrorMessage(
         `OpenCode backend error: ${name} — ${message}${ref ? ` (ref: ${ref})` : ''}`,
       );
@@ -249,6 +257,8 @@ export function extractOpenCodeError(raw: string): string | undefined {
 
 const OPENCODE_MODEL_ID = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/i;
 const OPENCODE_MODELS_TIMEOUT_MS = 15_000;
+/** Budget for `opencode auth import` into the isolated credential store. */
+const OPENCODE_AUTH_IMPORT_TIMEOUT_MS = 15_000;
 
 /**
  * Generate timeout for `opencode run`. Default CLI timeout is 120s. GLM-5.3-Flash
@@ -386,45 +396,112 @@ export class CliOpenCodeAdapter implements LLMProvider {
     const authContent = this.vault.getFile('opencode', 'auth.json', request.project);
     throwIfGenerationAborted(executionOptions);
 
-    let temporaryAuthRoot: string | undefined;
     let temporaryProjectRoot: string | undefined;
 
     try {
-      // Set up auth.json via XDG_DATA_HOME if available
       const env: Record<string, string> = { ...process.env as Record<string, string> };
 
+      // Always isolate from ~/.config/opencode. Home agent markdown and
+      // `__managed_by` keys get merged into `opencode run` otherwise, and the
+      // Go backend then either rejects the body or bills ~50k tokens of
+      // orchestrator prompt before the caller's text. Vault auth.json lives in
+      // the same tree (XDG_DATA_HOME) so there is one cleanup root.
+      const isolatedConfig = {
+        mcp: {},
+        plugin: [],
+        instructions: [],
+        snapshot: false,
+        share: 'disabled',
+        autoupdate: false,
+      };
+      const noTools = request.tools === 'none';
+      temporaryProjectRoot = mkdtempSync(
+        join(tmpdir(), noTools ? 'opencode-no-tools-' : 'opencode-isolated-'),
+      );
+      // OpenCode resolves config as `$XDG_CONFIG_HOME/opencode` and still
+      // loads `~/.config/opencode/{agents,skills}` unless HOME is the same tree.
+      // Measured: home config → ~49k input tokens for "hola"; HOME-isolated → ~7.5k.
+      const configDir = join(temporaryProjectRoot, 'opencode');
+      mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      const projectConfig = noTools
+        ? {
+            ...isolatedConfig,
+            agent: {
+              'gate1-no-tools': {
+                model,
+                tools: { '*': false },
+                permission: { '*': 'deny' },
+              },
+            },
+            permission: { '*': 'deny' },
+            tools: { '*': false },
+          }
+        : isolatedConfig;
+      writeFileSync(join(configDir, 'opencode.json'), JSON.stringify(projectConfig), {
+        mode: 0o600,
+      });
+      env['HOME'] = temporaryProjectRoot;
+      env['XDG_CONFIG_HOME'] = temporaryProjectRoot;
+      env['XDG_DATA_HOME'] = temporaryProjectRoot;
+
+      // Credential injection (investigated 2026-11-11, opencode v2.2.6):
+      // v2 no longer reads auth.json (v1 flat map) from the data dir —
+      // credentials live in the SQLite store (opencode.db, `credential`
+      // table). Writing auth.json anywhere in the isolated tree never
+      // activated opencode-go ("provider.no-route: Model unavailable"), while
+      // free opencode/* models worked because they need no credentials. The
+      // supported non-interactive path is `opencode auth import --standalone`,
+      // which seeds the isolated credential store from an auth-export JSON
+      // array on stdin (schema requires per-entry `id` — any stable string —
+      // and value.type "key"). Verified: after import, all opencode-go models
+      // list and route. Import failures are non-fatal: free models need no
+      // credentials, and paid ones surface a clear backend error event.
+      // NOTE: the vault's opencode-go API key is currently rejected server-side
+      // with provider.auth/api_key_expired — renewal in OpenCode Console is a
+      // user task, not an adapter fix.
       if (authContent) {
-        temporaryAuthRoot = mkdtempSync(join(tmpdir(), 'opencode-auth-'));
-        const authDir = join(temporaryAuthRoot, 'opencode');
-        mkdirSync(authDir, { recursive: true, mode: 0o700 });
-        writeFileSync(join(authDir, 'auth.json'), authContent, { mode: 0o600 });
-        env['XDG_DATA_HOME'] = temporaryAuthRoot;
+        try {
+          const legacy = JSON.parse(authContent) as unknown;
+          const exportPayload: unknown[] = [];
+          if (isRecord(legacy)) {
+            for (const [integrationId, entry] of Object.entries(legacy)) {
+              if (isRecord(entry) && typeof entry['key'] === 'string') {
+                exportPayload.push({
+                  id: `bridge-${integrationId}`,
+                  integrationID: integrationId,
+                  label: 'API key',
+                  active: true,
+                  value: { type: 'key', key: entry['key'] },
+                });
+              }
+            }
+          }
+          if (exportPayload.length > 0) {
+            await execCliAsync('opencode', ['auth', 'import', '--standalone'], {
+              input: JSON.stringify(exportPayload),
+              env,
+              cwd: temporaryProjectRoot,
+              timeout: OPENCODE_AUTH_IMPORT_TIMEOUT_MS,
+            });
+          }
+        } catch {
+          // Best-effort: a broken vault auth.json must not break free-model
+          // requests (see comment above).
+        }
       }
 
-       const args = ['run', '--model', model];
-       if (request.tools === 'none') {
-         temporaryProjectRoot = mkdtempSync(join(tmpdir(), 'opencode-no-tools-'));
-         const noToolsConfig = {
-           agent: {
-             'gate1-no-tools': {
-               model,
-               tools: { '*': false },
-               permission: { '*': 'deny' },
-             },
-           },
-           permission: { '*': 'deny' },
-           tools: { '*': false },
-           mcp: {},
-           plugin: [],
-           instructions: [],
-           snapshot: false,
-           share: 'disabled',
-           autoupdate: false,
-         };
-         writeFileSync(join(temporaryProjectRoot, 'opencode.json'), JSON.stringify(noToolsConfig), { mode: 0o600 });
-         args.push('--agent', 'gate1-no-tools', '--pure', '--dir', temporaryProjectRoot);
-       }
-       args.push('--format', 'json');
+      const args = ['run', '--model', model];
+      if (noTools) {
+        args.push('--agent', 'gate1-no-tools');
+      }
+      // OpenCode v2.2.6 removed `--pure` and `--dir` ("Unrecognized flag").
+      // It now resolves the project from the process cwd, so isolation moved
+      // to `cwd: temporaryProjectRoot` below. `--standalone` replaces the old
+      // background-service sharing: v2.2.6 pins the background service to a
+      // fixed port (49374), and an isolated env (HOME/XDG=tmp) cannot see the
+      // real service's handshake, so without --standalone the CLI tries to
+      // start its own server on the same fixed port and dies with exit 1.
+      args.push('--standalone', '--format', 'json');
 
       // Combine system + user prompt (OpenCode CLI has no --system flag)
       const fullPrompt = request.system
@@ -435,6 +512,7 @@ export class CliOpenCodeAdapter implements LLMProvider {
       const { stdout: output } = await execCliAsync('opencode', args, {
         input: fullPrompt,
         env,
+        cwd: temporaryProjectRoot,
         timeout: resolveOpenCodeGenerateTimeoutMs(env),
         signal: executionOptions?.signal,
       });
@@ -504,9 +582,6 @@ export class CliOpenCodeAdapter implements LLMProvider {
         sanitizeErrorMessage(`OpenCode CLI failed: ${execError.message ?? String(error)}`),
       );
     } finally {
-      if (temporaryAuthRoot !== undefined) {
-        rmSync(temporaryAuthRoot, { recursive: true, force: true });
-      }
       if (temporaryProjectRoot !== undefined) {
         rmSync(temporaryProjectRoot, { recursive: true, force: true });
       }
