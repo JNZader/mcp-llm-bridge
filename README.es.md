@@ -2,1646 +2,269 @@
 
 # MCP LLM Bridge
 
-**Gateway LLM cifrado y servidor MCP para enrutar API keys, suscripciones CLI y selección de modelos a través de un único endpoint compatible con OpenAI.**
+**Gateway LLM cifrado autoalojado y servidor MCP que unifica 17 proveedores API/CLI, un vault SQLite con AES-256-GCM, enrutamiento sensible a la tarea y 30 herramientas MCP estáticas detrás de endpoints compatibles con OpenAI y Anthropic.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-green.svg)](https://nodejs.org/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
+[![TypeScript 5.7](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
 [![Docker Ready](https://img.shields.io/badge/Docker-Ready-2496ED.svg)](https://docs.docker.com/)
 
 </div>
 
-Read this in: [English](README.md) · [Español](README.es.md)
+Leer en: [English](README.md) · [Español](README.es.md)
 
-## Enlaces de Demostración
+## Problema
 
-- Gateway en vivo: [https://gateway.javierzader.com](https://gateway.javierzader.com)
-- Objetivo de integración GHAGGA: [https://github.com/JNZader/ghagga](https://github.com/JNZader/ghagga)
-- OpenCode: [https://github.com/anomalyco/opencode](https://github.com/anomalyco/opencode)
+Usar varios proveedores de LLM y agentes de código a la vez implica lidiar con:
 
-Capturas próximamente.
+- **Secretos dispersos:** Las API keys y los archivos de autenticación CLI (`auth.json`, `.credentials.json`, `oauth_creds.json`) terminan duplicados entre repositorios, shells locales y contenedores sin alcance por proyecto ni cifrado en reposo.
+- **Interfaces incompatibles:** Las APIs directas, los clientes con formato OpenAI, los clientes con formato Anthropic y las suscripciones CLI locales exigen credenciales, esquemas de request y formatos de streaming distintos.
+- **Sin resiliencia ni control de costos unificado:** Sin un gateway común, cada aplicación reimplementa por separado cadenas de fallback, circuit breakers, timeouts, rate limits, registro de uso y límites de tamaño.
+- **Utilidades de agentes fragmentadas:** Los flujos multi-agente suelen necesitar búsqueda semántica de código, estado compartido sin conflictos y paginación de conversaciones largas junto a la generación de texto.
 
-## Resumen Rápido del Portfolio
+## Contexto
 
-- Un solo servicio para enrutamiento de LLM, almacenamiento cifrado de credenciales, herramientas MCP y acceso HTTP compatible con OpenAI.
-- 11 adaptadores de proveedores hoy: 5 proveedores de API directa más 6 proveedores respaldados por CLI.
-- Soporta API keys y flujos basados en archivos de autenticación, incluyendo `auth.json` y `.credentials.json`.
-- Incluye enrutamiento de bridge sensible a la tarea, enrutamiento de modelos, credenciales con alcance de proyecto con fallback global, búsqueda semántica de código, compresión de contexto y estado compartido CRDT.
-- Se distribuye como herramienta de desarrollo local, gateway HTTP autoalojado, servidor MCP stdio y despliegue Docker.
+`mcp-llm-bridge` (`v0.6.0`) es un gateway LLM autoalojado y servidor MCP pensado para desarrollo local y despliegues en VPS de un solo inquilino. Funciona como capa centralizada de enrutamiento y credenciales para herramientas compatibles con OpenAI (como [OpenCode](https://github.com/anomalyco/opencode) y [GHAGGA](https://github.com/JNZader/ghagga)), clientes compatibles con Anthropic (vía `/v1/messages`) y clientes MCP stdio locales.
 
-## Por Qué Importa
+El repositorio incluye dos superficies de interfaz que coexisten: un shell local de operaciones integrado servido en `GET /` (gestión local de credenciales/archivos de autenticación y pruebas rápidas de generación) y un dashboard de administración en React bajo `dashboard/` (compilado en `docs/` y desplegado en GitHub Pages).
 
-- Centraliza secretos en lugar de dispersar tokens de proveedores por cada proyecto y herramienta.
-- Permite reutilizar suscripciones CLI como OpenCode, Claude, Gemini, Codex, Qwen y Copilot detrás de una sola interfaz.
-- Le da a las herramientas compatibles con OpenAI un endpoint único y estable, preservando la metadata de resolución de proveedor/modelo.
-- Soporta configuraciones multi-proyecto donde las credenciales específicas de proyecto sobrescriben los valores por defecto de `_global` de forma limpia.
-- Expone herramientas MCP más allá de la generación simple: operaciones de vault, búsqueda de código, estado compartido, inspección de uso y gestión de grupos de proveedores.
+## Características
+
+### 1. Acceso Multiprotocolo (HTTP + MCP stdio + Subcomandos CLI)
+
+- **Generación Nativa (`POST /v1/generate`):** Soporta selección automática de proveedor, credenciales con alcance por proyecto, modo `strict`, fijación con `requireProvider` y `routingMode: "contractual"` (verifica el proveedor/modelo exacto y deshabilita todo fallback, offloading, grupos, sticky sessions y overrides del model-router).
+- **Chat Compatible con OpenAI (`POST /v1/chat/completions`, `GET /v1/models`):** Completions con y sin streaming conservando el formato de respuesta de OpenAI mientras agrega metadata de resolución en `x_gateway`.
+- **Anthropic Messages API (`POST /v1/messages`):** Respuestas SSE en streaming y sin streaming construidas sobre el mismo pipeline interno del router; acepta tanto `Authorization: Bearer <token>` como `x-api-key: <token>`.
+- **Servidor MCP stdio (30 herramientas estáticas + plugins dinámicos):** Expone 23 herramientas core (generación, CRUD del vault, grupos, circuit breakers, uso, búsqueda de código, estado compartido CRDT, aprobaciones, LLM local y descubrimiento HF) más 7 herramientas de conversación PageIndex. Con `MCP_DYNAMIC_SERVERS=true`, carga plugins `.mcp-server.js` desde `MCP_SERVERS_DIR` (por defecto `./mcp-servers`).
+- **5 Modos de Entrada CLI (`src/index.ts`):**
+  - Por defecto (sin argumentos): solo MCP stdio · `--http`: MCP stdio + HTTP · `serve`: solo HTTP · `setup-claude-code`: registra `dist/index.js` como servidor MCP sin crear archivos del vault · `setup-gateway`: muestra (o escribe con `--apply`) `ANTHROPIC_BASE_URL` y `ANTHROPIC_AUTH_TOKEN` para que las herramientas CLI con formato Anthropic pasen por `/v1/messages`.
+
+### 2. Adaptadores de Proveedores (17 por Defecto + LLM Local Opcional)
+
+La prioridad por defecto prueba los adaptadores API antes que los adaptadores CLI, salvo que se indique un modelo/proveedor explícito, un grupo o una regla de enrutamiento.
+
+#### Proveedores API (11)
+
+Proveedor (`ID`, alias): modelo por defecto; se indica la variable de entorno cuando se lee alguna, y si no, la key sale del vault. Anthropic (`anthropic`): `claude-sonnet-4-20250514` · OpenAI (`openai`): `gpt-4o` · Google (`google`): `gemini-2.5-flash` · Groq (`groq`): `llama-3.3-70b-versatile` · OpenRouter (`openrouter`): `deepseek/deepseek-chat` · Cerebras (`cerebras`): `gpt-oss-120b` [`CEREBRAS_API_KEY`] · Z.AI (`zai`, alias `glm`): `glm-4.6` [`ZAI_API_KEY`] · NVIDIA NIM (`nvidia`): `meta/llama-3.3-70b-instruct` [`NVIDIA_API_KEY`] · Mistral (`mistral`): `mistral-small-latest` [`MISTRAL_API_KEY`] · SambaNova (`sambanova`): `Meta-Llama-3.3-70B-Instruct` [`SAMBANOVA_API_KEY`] · Hyperbolic (`hyperbolic`): `meta-llama/Llama-3.3-70B-Instruct` [`HYPERBOLIC_API_KEY`].
+
+#### Proveedores CLI (6) y Backend Local Opcional
+
+Proveedor (`ID`, alias): comando; material de autenticación. OpenCode CLI (`opencode-cli`, alias `opencode`): `opencode`; `auth.json` (vault); refresco dinámico vía `opencode models` (TTL 5 min) · Claude CLI (`claude-cli`): `claude`; `.credentials.json` (vault) · Antigravity CLI (`antigravity-cli`, alias `gemini`, `gemini-cli`): `agy`; `settings.json` + `oauth_creds.json` (vault) · Codex CLI (`codex-cli`, alias `codex`): `codex`; `auth.json` (vault) · Qwen CLI (`qwen-cli`, alias `qwen`): `qwen`; `settings.json` + `oauth_creds.json` (vault) · Copilot CLI (`copilot-cli`, alias `copilot`): `copilot`; credenciales de token (vault) · Opt-in: Local LLM (`local-llm`): HTTP (`OLLAMA_URL` / `LM_STUDIO_URL`); activo con `LOCAL_LLM_ENABLED=true`; detecta Ollama y LM Studio con fallback a cloud.
+
+### 3. Vault de Credenciales Cifrado y Alcance por Proyecto
+
+- **Cifrado en reposo:** Las API keys (`/v1/credentials`) y los archivos de autenticación CLI (`/v1/files`) se cifran con AES-256-GCM en SQLite (`~/.llm-gateway/vault.db`, modo WAL) usando una clave maestra de 32 bytes (`LLM_GATEWAY_MASTER_KEY` o `~/.llm-gateway/master.key` con permisos `0600`).
+- **Overrides por proyecto con fallback a `_global`:** Se puede indicar `"project": "my-app"` en el cuerpo JSON o el header `X-Project: my-app` (prioridad del cuerpo); la resolución busca primero en el proyecto y luego en `_global`.
+- **Materialización segura y sincronización OAuth:** Los endpoints de listado enmascaran siempre los secretos. Los adaptadores CLI materializan archivos de autenticación en directorios `HOME` temporales y los limpian en bloques `finally`. Incluye soporte de refresco/sincronización OAuth de Claude (`src/vault/claude-oauth.ts`) y rotación multi-clave (`src/vault/multi-key-manager.ts`).
+- **Almacenamiento:** Todo vive en la base SQLite de `~/.llm-gateway/vault.db` (`LLM_GATEWAY_DB_PATH`). Sus 11 migraciones hacia adelante en `src/migrations/` cubren `request_logs`, `analytics`, `multi_key`, `model_sync`, `price_sync`, `groups`, `comparison` y columnas de tokens, contadores de salud e ID de correlación. Las tablas `credentials` y `files` las crea `src/vault/schema.ts`, `hf_model_cache` la maneja el cliente de HuggingFace (`src/model-discovery/hf-client.ts`) y PageIndex tiene su propia base (`src/pageindex/database.ts`). Las configuraciones de enrutamiento opcionales (`~/.llm-gateway/bridge.yaml`, `model-routing.json`) se cargan al inicio, y el catálogo de modelos gratuitos viene en `src/free-models/catalog.json` (16 proveedores, 100 modelos, `generatedAt: 2026-04-04`).
+
+### 4. Enrutamiento, Balanceo, Resiliencia y Comparación
+
+- **Pila de precedencia de enrutamiento:**
+  1. Sticky sessions del router (`SessionManager`).
+  2. Grupos de proveedores (`/v1/groups`, estrategias: `round-robin`, `random`, `failover`, `weighted`, patrón glob `modelPattern`, `stickyTTL`).
+  3. `ModelRouter` (`MODEL_ROUTING_ENABLED=true`, reglas en `model-routing.json` por tipo de tarea, nivel de costo `free|cheap|standard|expensive` y feedback de calidad en ventana móvil).
+  4. Offloading a LLM local (`LOCAL_LLM_ENABLED=true`, solo si `ModelRouter` está deshabilitado o no encuentra coincidencia).
+  5. Resolución estándar (dueño del modelo -> preferencia de proveedor -> API antes que CLI) y Cross-Model Bridge opcional (`~/.llm-gateway/bridge.yaml` para `large-context`, `code-review`, `fast-completion`, `default`).
+  6. Reordenamiento opcional por latencia (`LATENCY_ROUTING=true`, `GET /v1/latency`).
+- **Resiliencia y fallbacks:** Circuit breakers por proveedor con umbrales de fallo y backoff exponencial configurables (`/v1/circuit-breaker/*`), fallback opcional a catálogo de modelos gratuitos (`FALLBACK_STRATEGY=free-models`, `FREE_MODEL_CATALOG=true`, 16 proveedores / 100 modelos en `src/free-models/catalog.json`) y cancelación por deadline HTTP vía `AbortController`.
+- **Comparación lado a lado:** `POST /v1/compare` y `GET /v1/compare/history` comparan múltiples proveedores/modelos con tope opcional de gasto (`MAX_COMPARISON_COST_USD`).
+
+### 5. Optimización de Prompts, Contexto y Salidas
+
+- **Prompt de Tres Partes (`OPTIMIZE_MESSAGES_ENABLED=true`):** Acepta campos estructurados `system`, `context` e `instruction` en `/v1/generate`, `/v1/chat/completions` y `llm_generate`, con separación heurística automática para entradas planas `prompt`.
+- **Compresión de Salida RTK (`ENABLE_OUTPUT_COMPRESSION=true`):** Aplica pases de `filter`, `group`, `truncate` y `deduplicate` sobre salidas de herramientas MCP; estadísticas expuestas en `GET /v1/compression/stats`.
+- **Compresión de Contexto (`CompressorService`):** Worker en segundo plano + caché LRU con estrategias `extractive`, `structural` y `token-budget` (`src/context-compression/`).
+- **Paginación de Conversaciones PageIndex:** 7 herramientas MCP estáticas (`conversation_paginate`, `conversation_get_page`, `conversation_context`, `conversation_navigate`, `conversation_info`, `conversation_find_relevant`, `conversation_check_compaction`) para navegar historiales extensos sin desbordar la ventana de contexto.
+
+### 6. Inteligencia de Código Multi-Agente y Estado Compartido
+
+- **Búsqueda Semántica de Código (`index_codebase`, `code_search`):** Tres modos — `keyword` (coincidencia exacta/prefijo/difusa por trigramas), `vector` (similitud de coseno sobre embeddings de 384 dimensiones con runtime local ONNX `Xenova/all-MiniLM-L6-v2` y fallback opcional a OpenAI/Voyage) e `hybrid` (Reciprocal Rank Fusion de keyword + MiniSearch BM25 + vector) — sobre 12 extensiones por defecto (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`, `.go`, `.rs`, `.java`, `.rb`, `.lua`) con seguimiento opcional de imports multi-hop.
+- **Estado Compartido CRDT (`shared_state`):** Capa de estado libre de conflictos para múltiples agentes con `g-counter`, `lww-register` y `or-set` mediante operaciones `read`, `write`, `list`, `snapshot` y `merge`.
+- **Descubrimiento y Sincronización de Catálogos:** Auto-descubrimiento opcional con metadata de HuggingFace para backends locales (`AUTO_DISCOVER_MODELS=true`, `POST /v1/admin/discover`, herramienta MCP `discover_models`, cacheado en SQLite `hf_model_cache`), más endpoints admin de sincronización de modelos y precios.
+
+### 7. Controles de Seguridad, Observabilidad y Dashboards
+
+- **Autenticación y Autorización:** Validación en tiempo constante de bearer token / `x-api-key` (`LLM_GATEWAY_AUTH_TOKEN`, mínimo 32 caracteres; obligatorio con `NODE_ENV=production` o `LLM_GATEWAY_AUTH_REQUIRED=true`), login admin con GitHub OAuth JWT (`/auth/github*`) y middleware opcional de API keys multi-inquilino.
+- **Perfiles de Seguridad y Flujos de Aprobación:** Tres perfiles integrados (`local-dev`, `restricted`, `open`) aplicados sobre endpoints HTTP y `ListTools`/`CallTool` de MCP, además de aprobación humana explícita (`/v1/approvals/*`, `approval_list`, `approval_approve`, `approval_deny`) para herramientas destructivas en perfiles distintos de `local-dev`.
+- **Endurecimiento HTTP:** Límites compilados (constantes en `src/core/constants.ts`, no variables de entorno): límite de cuerpo en streaming de 1 MB (`MAX_BODY_SIZE`) y límites de campos Zod de 512.000 caracteres por prompt (`MAX_PROMPT_LENGTH`), 256 mensajes de chat (`MAX_CHAT_MESSAGES`), 512 caracteres por identificador (`MAX_IDENTIFIER_LENGTH`) y 16.384 caracteres por secreto de credencial (`MAX_CREDENTIAL_SECRET_LENGTH`), rate limiting por IP con `TRUSTED_PROXY_IPS`, IDs de correlación (`X-Correlation-ID`) y sanitización de errores.
+- **Observabilidad:** Métricas Prometheus (`/metrics`), trazas OpenTelemetry (`@opentelemetry/sdk-node`), logs estructurados con Pino, logs de requests en SQLite (`/v1/logs`), estimación de costos/precios (`/v1/cost/*`, `/v1/usage*`) y analíticas agregadas (`/v1/analytics`).
+- **Dashboards Duales:** Shell local de operaciones integrado (`GET /`) y SPA admin en React 19 (`dashboard/`, 9 páginas: Overview, Providers, Usage, Groups, CircuitBreakers, Settings, WiringSprint, Login, OAuthCallback).
+
+## Stack
+
+Node.js 22+ y TypeScript 5.7 (ESM) · Hono 4 para el servidor HTTP · `@modelcontextprotocol/sdk` para MCP stdio · `better-sqlite3` (WAL) con Node `crypto` (AES-256-GCM) · Zod 4 · MiniSearch y `@xenova/transformers` (`all-MiniLM-L6-v2`) para búsqueda de código · `prom-client`, OpenTelemetry y Pino · React 19, Vite 8, Tailwind CSS 4, TanStack Query 5 y Recharts 3 para el dashboard admin · `pnpm` 12, `tsup`, `node:test`, Vitest 4 y Docker (179 archivos de test backend + 4 del dashboard).
+
+## Cómo Funciona
+
+1. **Ingreso y Compuerta de Seguridad:** Un cliente invoca HTTP (`/v1/generate`, `/v1/chat/completions`, `/v1/messages` o rutas de gestión) o MCP stdio. Los middlewares aplican límites de cuerpo/campos, rate limiting, IDs de correlación, autenticación (Bearer / `x-api-key` / JWT de GitHub OAuth), perfiles de seguridad y (para herramientas MCP destructivas) flujos de aprobación.
+2. **Normalización y Optimización del Request:** Los transformadores de entrada normalizan payloads de OpenAI, Anthropic o nativos hacia `InternalLLMRequest`, dividiendo opcionalmente prompts planos en formato de tres partes (`system`/`context`/`instruction`).
+3. **Planificación de Candidatos y Enrutamiento:** El `Router` resuelve los proveedores candidatos siguiendo la pila de precedencia (pin contractual o sticky session -> grupos -> `ModelRouter` -> offloading a LLM local -> resolución estándar / `bridge.yaml` -> orden por latencia), omitiendo circuit breakers abiertos.
+4. **Resolución de Vault y Ejecución:** El adaptador seleccionado obtiene las credenciales del proyecto (o `_global`) desde el vault SQLite AES-256-GCM. Los adaptadores API llaman a sus SDKs/endpoints HTTP; los adaptadores CLI materializan archivos de autenticación en un `HOME` temporal, ejecutan la CLI de forma asíncrona con propagación de cancelación y limpian en `finally`.
+5. **Respuesta, Compresión y Telemetría:** La respuesta sale en streaming o completa con metadata de resolución (`resolvedProvider`, `resolvedModel`, `fallbackUsed`), las salidas MCP pasan por compresión RTK opcional y se registran costos/uso, métricas Prometheus, trazas OpenTelemetry y logs en SQLite.
+
+```mermaid
+flowchart TB
+  clients["Clientes: OpenCode, GHAGGA, Claude Code, curl, SDKs OpenAI/Anthropic, clientes MCP"]
+  http["HTTP (Hono, 64 rutas)<br/>/v1/generate · /v1/chat/completions<br/>/v1/messages · /v1/credentials · ..."]
+  mcp["MCP stdio (30 herramientas + plugins)<br/>llm_generate · vault_* · code_search<br/>shared_state · conversation_* · ..."]
+
+  subgraph core["Núcleo de mcp-llm-bridge"]
+    direction TB
+    sec["Seguridad y formato<br/>Auth · Perfiles de seguridad · Aprobaciones · Rate limit · Zod"]
+    orch["Orquestación<br/>Router · Grupos · ModelRouter · Bridge · Circuit breakers<br/>Offload a LLM local · Fallback a modelos gratuitos · Comparación"]
+    data["Datos e inteligencia<br/>Vault SQLite AES-256-GCM · Code search (BM25 + vector ONNX)<br/>Estado CRDT · PageIndex · Compresión · Métricas, trazas, logs"]
+    sec --> orch
+    orch <-.-> data
+  end
+
+  api["11 proveedores API<br/>Anthropic, OpenAI, Google, Groq, OpenRouter, Cerebras,<br/>Z.AI, NVIDIA, Mistral, SambaNova, Hyperbolic"]
+  cli["6 proveedores CLI + LLM local<br/>OpenCode, Claude, Antigravity, Codex, Qwen, Copilot<br/>Ollama / LM Studio (opt-in)"]
+
+  clients --> http
+  clients --> mcp
+  http --> sec
+  mcp --> sec
+  orch --> api
+  orch --> cli
+```
 
 ## Inicio Rápido
 
-```bash
-pnpm install
-pnpm run serve
-```
+> Nota: El checkout de código fuente (`main`) y la imagen Docker en GHCR corresponden a **`v0.6.0`**. El registro npm publica actualmente **`0.5.1`**.
 
-Abrí `http://localhost:3456`.
-
-Guardá una credencial y generá texto:
+### Desde Código Fuente (Node.js 22+, `pnpm` 12)
 
 ```bash
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -d '{"provider":"anthropic","apiKey":"sk-ant-..."}'
-
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"Explain quicksort in one paragraph"}'
-```
-
-Si configurás `LLM_GATEWAY_AUTH_TOKEN`, agregá `Authorization: Bearer <token>` a cada ruta protegida.
-
-## Ir a la Documentación Técnica
-
-- Referencia completa de la API: [README Técnico](#readme-técnico)
-- Modelo de autenticación y credenciales: [Autenticación](#autenticación), [Gestión de Credenciales](#gestión-de-credenciales)
-- Integración MCP: [Servidor MCP](#servidor-mcp)
-- Docker y autoalojamiento: [Despliegue con Docker](#despliegue-con-docker)
-
----
-
-## README Técnico
-
-## Tabla de Contenidos
-
-1. [Inicio Rápido](#inicio-rápido-1)
-2. [Dashboard](#dashboard)
-3. [Referencia de la API](#referencia-de-la-api)
-4. [Proveedores](#proveedores)
-5. [Autenticación](#autenticación)
-6. [Gestión de Credenciales](#gestión-de-credenciales)
-7. [Puente entre Modelos](#puente-entre-modelos)
-8. [Compresión de Contexto](#compresión-de-contexto)
-9. [Búsqueda Semántica de Código](#búsqueda-semántica-de-código)
-10. [Estado Multi-Agente CRDT](#estado-multi-agente-crdt)
-11. [Integraciones](#integraciones)
-12. [Despliegue con Docker](#despliegue-con-docker)
-13. [Servidor MCP](#servidor-mcp)
-14. [Configuración](#configuración)
-15. [Perfiles de Seguridad](#perfiles-de-seguridad)
-16. [Flujos de Aprobación](#flujos-de-aprobación)
-17. [Prompt de Tres Partes](#prompt-de-tres-partes)
-18. [Compresión de Salida RTK](#compresión-de-salida-rtk)
-19. [Offloading a LLM Local](#offloading-a-llm-local)
-20. [Enrutamiento de Modelos](#enrutamiento-de-modelos)
-21. [Auto-Descubrimiento HF](#auto-descubrimiento-hf)
-22. [Arquitectura](#arquitectura)
-23. [Seguridad](#seguridad)
-24. [Desarrollo](#desarrollo)
-25. [Licencia](#licencia)
-
-## Inicio Rápido
-
-```bash
-# Install dependencies
+git clone https://github.com/JNZader/mcp-llm-bridge.git
+cd mcp-llm-bridge
 pnpm install
 
-# Start the HTTP server + dashboard
+# Iniciar servidor HTTP + shell local integrado en http://localhost:3456
 pnpm run serve
 
-# MCP stdio mode only
+# O ejecutar solo modo MCP stdio
 pnpm run start
-```
 
-Flujo HTTP básico:
-
-```bash
-# Store a global Anthropic key
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -d '{"provider":"anthropic","apiKey":"sk-ant-..."}'
-
-# Generate text with automatic provider selection
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"Explain quicksort in one paragraph"}'
-```
-
-Si la autenticación está habilitada:
-
-```bash
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{"prompt":"Explain quicksort in one paragraph"}'
-```
-
-## Dashboard
-
-El repo actualmente tiene **dos superficies de dashboard**:
-
-- **Shell local integrado** en `http://localhost:3456/` — superficie de operaciones local legacy servida directamente por el bridge. Sigue siendo la fuente de verdad para la gestión local de credenciales/archivos de autenticación y la generación rápida de pruebas.
-- **App de administración en React** bajo `dashboard/` (compilada a `docs/`) — superficie de administración/observabilidad para overview, proveedores, uso, grupos, circuit breakers, configuración y vistas relacionadas.
-
-Coexisten intencionalmente por ahora y **no** tienen paridad completa de funcionalidades.
-
-- Demo alojada: [https://gateway.javierzader.com](https://gateway.javierzader.com)
-- Shell local integrado: `http://localhost:3456`
-
-### Configuración Inicial
-
-1. Iniciá el gateway con `pnpm run serve`.
-2. Abrí el dashboard.
-3. Ingresá la URL base de tu gateway.
-4. Ingresá el bearer token si `LLM_GATEWAY_AUTH_TOKEN` está configurado.
-5. Probá la conexión y guardá.
-
-### Capacidades del Shell Local Integrado
-
-- Agregar, listar, filtrar y eliminar API keys cifradas.
-- Subir archivos de autenticación para proveedores respaldados por CLI.
-- Inspeccionar la disponibilidad de proveedores y los modelos disponibles.
-- Enviar prompts de prueba e inspeccionar la metadata de proveedor/modelo devuelta.
-- Trabajar con credenciales con alcance de proyecto sin exponer secretos en crudo.
-
-### Capacidades de la App de Administración React
-
-- Overview / estado de proveedores / uso / grupos / circuit breakers / configuración
-- Visibilidad operativa orientada a administración sobre los subsistemas del bridge
-- Alojada por separado del shell integrado mediante la app `dashboard/`
-
-Mapeos de archivos de autenticación recomendados en la UI y la API:
-
-- `opencode` -> `auth.json`
-- `claude` -> `.credentials.json`
-- `codex` -> `auth.json`
-- `gemini` -> `settings.json` y `oauth_creds.json`
-- `qwen` -> `settings.json` y `oauth_creds.json`
-- `copilot` -> usar credenciales de token en lugar de archivos de autenticación
-
-## Referencia de la API
-
-Todos los endpoints protegidos requieren:
-
-```text
-Authorization: Bearer <your-token>
-```
-
-Cuando `LLM_GATEWAY_AUTH_TOKEN` no está configurado, la autenticación queda deshabilitada para desarrollo local. `GET /health` siempre se mantiene público.
-
-### Endpoints HTTP Principales
-
-| Endpoint | Método | Descripción |
-|----------|--------|-------------|
-| `/health` | GET | Chequeo de salud público para monitores de uptime y plataformas como Coolify |
-| `/metrics` | GET | Exportación de métricas Prometheus |
-| `/v1/generate` | POST | Endpoint de generación nativo |
-| `/v1/chat/completions` | POST | Chat completions compatible con OpenAI |
-| `/v1/models` | GET | Listado de modelos compatible con OpenAI |
-| `/v1/providers` | GET | Disponibilidad y metadata de proveedores |
-| `/v1/latency` | GET | Mediciones de latencia actuales cuando el enrutamiento por latencia está habilitado |
-| `/v1/cost/estimate` | GET | Estimación de costo para un modelo y cantidad de tokens |
-| `/v1/cost/models` | GET | Tabla de precios de modelos |
-| `/v1/usage` | GET | Registros de uso en crudo |
-| `/v1/usage/summary` | GET | Resumen agregado de uso |
-| `/v1/credentials` | POST / GET | Guardar y listar API keys cifradas |
-| `/v1/credentials/:id` | DELETE | Eliminar una credencial guardada |
-| `/v1/files` | POST / GET | Guardar y listar archivos de autenticación cifrados |
-| `/v1/files/:id` | DELETE | Eliminar un archivo de autenticación guardado |
-| `/v1/groups` | GET / POST | Listar o crear grupos de proveedores |
-| `/v1/groups/:id` | PUT / DELETE | Actualizar o eliminar un grupo de proveedores |
-
-### `POST /v1/generate`
-
-Endpoint de generación nativo con selección de proveedor/modelo y resolución de credenciales con alcance de proyecto.
-
-```bash
-# Auto-select provider
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{"prompt":"Explain quicksort in one paragraph"}'
-
-# Explicit provider + model + project
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -H 'X-Project: my-app' \
-  -d '{
-    "prompt":"Write a haiku about Rust",
-    "provider":"groq",
-    "model":"llama-3.3-70b-versatile",
-    "maxTokens":256,
-    "system":"You are a poet.",
-    "project":"my-app"
-  }'
-```
-
-Cuerpo del request:
-
-| Campo | Tipo | Requerido | Descripción |
-|-------|------|----------|-------------|
-| `prompt` | string | Sí | Prompt del usuario |
-| `system` | string | No | Prompt de sistema |
-| `provider` | string | No | ID de proveedor preferido |
-| `model` | string | No | ID de modelo específico |
-| `maxTokens` | number | No | Máximo de tokens de salida |
-| `project` | string | No | Alcance de credencial |
-| `strict` | boolean | No | Comportamiento de enrutamiento estricto cuando está soportado |
-
-Respuesta:
-
-```json
-{
-  "text": "Quicksort is a divide-and-conquer...",
-  "provider": "anthropic",
-  "model": "claude-sonnet-4-20250514",
-  "tokensUsed": 150,
-  "requestedProvider": null,
-  "requestedModel": null,
-  "resolvedProvider": "anthropic",
-  "resolvedModel": "claude-sonnet-4-20250514",
-  "fallbackUsed": false
-}
-```
-
-### `POST /v1/chat/completions`
-
-Endpoint de chat compatible con OpenAI. Es el camino directo para herramientas que ya hablan el formato OpenAI.
-
-- Se soportan requests con y sin streaming.
-- Los mensajes de sistema se colapsan en el prompt de sistema.
-- El contexto de conversación se reconstruye a partir de mensajes anteriores.
-- La respuesta se mantiene compatible con OpenAI y agrega metadata `x_gateway`.
-
-```bash
-curl -X POST http://localhost:3456/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "model":"claude-sonnet-4-20250514",
-    "messages":[
-      {"role":"system","content":"You are a helpful assistant."},
-      {"role":"user","content":"What is the capital of France?"}
-    ],
-    "max_tokens":1024
-  }'
-```
-
-Respuesta:
-
-```json
-{
-  "id": "chatcmpl-<uuid>",
-  "object": "chat.completion",
-  "created": 1710000000,
-  "model": "claude-sonnet-4-20250514",
-  "choices": [
-    {
-      "index": 0,
-      "message": { "role": "assistant", "content": "The capital of France is Paris." },
-      "finish_reason": "stop"
-    }
-  ],
-  "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 150 },
-  "x_gateway": {
-    "requestedProvider": null,
-    "requestedModel": "claude-sonnet-4-20250514",
-    "resolvedProvider": "anthropic",
-    "resolvedModel": "claude-sonnet-4-20250514",
-    "fallbackUsed": false,
-    "tokensUsed": 150
-  }
-}
-```
-
-### `GET /v1/models`
-
-Lista los modelos disponibles en formato compatible con OpenAI.
-
-```bash
-curl http://localhost:3456/v1/models \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-```json
-{
-  "object": "list",
-  "data": [
-    {
-      "id": "claude-sonnet-4-20250514",
-      "object": "model",
-      "created": 0,
-      "owned_by": "llm-gateway",
-      "name": "Claude Sonnet 4",
-      "provider": "anthropic",
-      "max_tokens": 8192
-    }
-  ]
-}
-```
-
-### `GET /v1/providers`
-
-Lista los proveedores registrados y su disponibilidad.
-
-```bash
-curl http://localhost:3456/v1/providers \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-```json
-{
-  "providers": [
-    { "id": "anthropic", "name": "Anthropic", "type": "api", "available": true },
-    { "id": "openai", "name": "OpenAI", "type": "api", "available": false },
-    { "id": "opencode-cli", "name": "OpenCode CLI", "type": "cli", "available": true }
-  ]
-}
-```
-
-### API de Credenciales
-
-Guarda API keys cifradas en reposo. La clave de upsert es `(provider, keyName, project)`.
-
-```bash
-# Global credential
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"anthropic",
-    "keyName":"default",
-    "apiKey":"sk-ant-api03-..."
-  }'
-
-# Project-scoped credential
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"openai",
-    "keyName":"default",
-    "apiKey":"sk-proj-...",
-    "project":"my-app"
-  }'
-```
-
-```json
-{ "id": 1, "provider": "anthropic", "keyName": "default", "project": "_global" }
-```
-
-Listar credenciales:
-
-```bash
-curl http://localhost:3456/v1/credentials \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-
-curl 'http://localhost:3456/v1/credentials?project=my-app' \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-```json
-{
-  "credentials": [
-    {
-      "id": 1,
-      "provider": "anthropic",
-      "keyName": "default",
-      "project": "_global",
-      "maskedValue": "sk-ant-...***",
-      "createdAt": "2025-01-15 10:30:00",
-      "updatedAt": "2025-01-15 10:30:00"
-    }
-  ]
-}
-```
-
-Eliminar una credencial:
-
-```bash
-curl -X DELETE http://localhost:3456/v1/credentials/1 \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-### API de Archivos de Autenticación
-
-Guarda archivos de autenticación para proveedores respaldados por CLI, cifrados en reposo. La clave de upsert es `(provider, fileName, project)`.
-
-Este es el camino que preserva los flujos legacy de `auth.json` y `.credentials.json`.
-
-```bash
-# OpenCode auth.json
-curl -X POST http://localhost:3456/v1/files \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"opencode",
-    "fileName":"auth.json",
-    "content":"{\"token\":\"oc-...\"}",
-    "project":"_global"
-  }'
-
-# Claude CLI .credentials.json
-curl -X POST http://localhost:3456/v1/files \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"claude",
-    "fileName":".credentials.json",
-    "content":"{\"claudeAiOauth\":{...}}",
-    "project":"my-app"
-  }'
-```
-
-```json
-{ "id": 1, "provider": "opencode", "fileName": "auth.json", "project": "_global" }
-```
-
-Listar archivos de autenticación:
-
-```bash
-curl http://localhost:3456/v1/files \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-
-curl 'http://localhost:3456/v1/files?project=my-app' \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-```json
-{
-  "files": [
-    {
-      "id": 1,
-      "provider": "opencode",
-      "fileName": "auth.json",
-      "project": "_global",
-      "createdAt": "2025-01-15"
-    }
-  ]
-}
-```
-
-Eliminar un archivo de autenticación:
-
-```bash
-curl -X DELETE http://localhost:3456/v1/files/1 \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-### Uso, Costo, Métricas y Salud
-
-Registros de uso:
-
-```bash
-curl 'http://localhost:3456/v1/usage?project=my-app&limit=50' \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-Resumen de uso:
-
-```bash
-curl 'http://localhost:3456/v1/usage/summary?groupBy=provider&project=my-app' \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-Estimación de costo:
-
-```bash
-curl 'http://localhost:3456/v1/cost/estimate?model=claude-sonnet-4-20250514&inputTokens=1000&outputTokens=500' \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-Métricas Prometheus:
-
-```bash
-curl http://localhost:3456/metrics \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-Chequeo de salud:
-
-```bash
-curl http://localhost:3456/health
-```
-
-`GET /health` devuelve la constante de runtime `VERSION` (`src/core/constants.ts`) más uptime, modo de autenticación y conteo de proveedores:
-
-```json
-{
-  "status": "ok",
-  "version": "0.3.1",
-  "timestamp": "2025-01-15T10:30:00.000Z",
-  "uptime": 3600,
-  "auth": { "enabled": true, "mode": "bearer" },
-  "providers": { "total": 11, "available": 3 }
-}
-```
-
-Nota: la constante `VERSION` y el campo `version` de `package.json` no se mantienen sincronizados — `/health` reporta la primera.
-
-### Grupos de Proveedores
-
-Los grupos de proveedores te permiten definir pools lógicos para balanceo y failover.
-
-```bash
-curl -X POST http://localhost:3456/v1/groups \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "name":"fast-models",
-    "modelPattern":"gpt-*,claude-*",
-    "members":[
-      {"provider":"groq","weight":2,"priority":1},
-      {"provider":"anthropic","weight":1,"priority":2}
-    ],
-    "strategy":"weighted",
-    "stickyTTL":300
-  }'
-```
-
-## Proveedores
-
-### Proveedores de API
-
-| Proveedor | ID | Autenticación | Modelos de Ejemplo |
-|----------|----|------|----------------|
-| Anthropic | `anthropic` | API key | `claude-sonnet-4-20250514`, `claude-haiku-4-20250414` |
-| OpenAI | `openai` | API key | `gpt-4o`, `gpt-4o-mini`, `o3-mini` |
-| Google | `google` | API key | `gemini-2.5-flash`, `gemini-2.5-pro` |
-| Groq | `groq` | API key | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` |
-| OpenRouter | `openrouter` | API key | `deepseek/deepseek-chat`, `anthropic/claude-sonnet-4` |
-
-### Proveedores CLI
-
-| Proveedor | ID | Material de Autenticación | Notas |
-|----------|----|---------------|-------|
-| OpenCode CLI | `opencode-cli` | `auth.json` del vault | Catálogo de modelos amplio vía enrutamiento por suscripción |
-| Claude CLI | `claude-cli` | `.credentials.json` del vault | Usa credenciales de Claude Max |
-| Gemini CLI | `gemini-cli` | Archivos de autenticación de la CLI | Ejecución local respaldada por CLI |
-| Codex CLI | `codex-cli` | `auth.json` | Ejecución respaldada por la CLI de OpenAI |
-| Qwen CLI | `qwen-cli` | Archivos de autenticación de la CLI | Acceso local/por suscripción a Qwen |
-| Copilot CLI | `copilot-cli` | credenciales de token | Enrutamiento respaldado por GitHub Copilot |
-
-### Cobertura de Modelos de OpenCode
-
-OpenCode es el catálogo más grande acá y es una de las razones por las que este bridge resulta útil.
-
-`GET /v1/models` se refresca desde `opencode models` (TTL 5 min). El fallback
-del adaptador es el nivel gratuito `opencode/*` más los ids de suscripción
-`opencode-go/*`; discovery agrega lo demás que liste el CLI (`google/*`,
-`antigravity/*`, `openai/*`, `kimi-for-coding/*`). Anthropic y GitHub Copilot
-**no** se anuncian salvo que el CLI los liste.
-
-Ejemplos representativos:
-
-- `opencode-go/deepseek-v4-flash`
-- `opencode/big-pickle`
-- `opencode-go/kimi-k2.7-code`
-- `openai/gpt-5.4`
-
-### Prioridad de Proveedores y Fallback
-
-Comportamiento por defecto sin un proveedor/modelo explícito:
-
-1. Se prueban primero los proveedores de API.
-2. Los proveedores CLI siguen como fallback.
-3. Si se solicita un modelo explícitamente, se prefiere el proveedor propietario.
-4. Si el enrutamiento del bridge está habilitado, el bridge puede sobrescribir la elección inicial de proveedor y luego recorrer la cadena de fallback configurada.
-
-## Autenticación
-
-### Bearer Token
-
-Configurá `LLM_GATEWAY_AUTH_TOKEN` para proteger las rutas HTTP.
-
-```bash
-# Generate a secure token
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-
-export LLM_GATEWAY_AUTH_TOKEN="your-64-char-hex-token"
-```
-
-El token debe tener al menos 32 caracteres.
-
-### Reglas de Autenticación
-
-| Ruta | Requiere Bearer Auth |
-|------|:-------------:|
-| `GET /health` | No |
-| `OPTIONS *` (preflight CORS) | No |
-| `/auth/github/*` | No |
-| `/v1/admin/*` (toda la superficie de admin) | No |
-| Todas las demás rutas HTTP, incluyendo el dashboard y `/metrics`, cuando el token está configurado | Sí |
-
-Comportamiento importante:
-
-- El middleware de bearer-auth se salta **todo** el prefijo `/v1/admin/*`, no solo `/v1/admin/auth-config`. Las rutas de admin se protegen con sus propios chequeos JWT de dashboard/GitHub-OAuth (`verifyDashboardJwt`) en lugar del bearer token estático. Tené esto en cuenta al exponer el gateway públicamente.
-- El dashboard (rutas no-admin) está protegido cuando el bearer auth está habilitado.
-- MCP stdio no usa bearer auth HTTP porque corre como proceso local.
-- La comparación de tokens es de tiempo constante vía `timingSafeEqual`.
-
-### Alcance de Proyecto
-
-El alcance de proyecto puede proveerse en cualquiera de estos lugares:
-
-1. Campo del cuerpo JSON: `"project": "my-app"`
-2. Header: `X-Project: my-app`
-
-El campo del cuerpo tiene prioridad sobre el header.
-
-## Gestión de Credenciales
-
-### Credenciales Globales vs. de Proyecto
-
-La resolución de credenciales sigue el mismo patrón para API keys y archivos de autenticación:
-
-1. Probar la entrada específica del proyecto.
-2. Recurrir a `_global`.
-
-Eso te permite mantener un valor por defecto compartido mientras seguís aislando overrides por app o cliente.
-
-### Claves de API
-
-Las API keys se cifran con AES-256-GCM y se guardan en SQLite.
-
-```bash
-# Global key
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{"provider":"anthropic","apiKey":"sk-ant-..."}'
-
-# Project key
-curl -X POST http://localhost:3456/v1/credentials \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{"provider":"anthropic","apiKey":"sk-ant-project-...","project":"my-app"}'
-```
-
-### Archivos de Autenticación
-
-Los adaptadores CLI usan autenticación basada en archivos cuando es necesario. Estos archivos también se cifran y se guardan en el vault.
-
-```bash
-# OpenCode auth.json
-curl -X POST http://localhost:3456/v1/files \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"opencode",
-    "fileName":"auth.json",
-    "content":"{\"token\":\"oc-...\"}"
-  }'
-
-# Claude CLI .credentials.json
-curl -X POST http://localhost:3456/v1/files \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "provider":"claude",
-    "fileName":".credentials.json",
-    "content":"{\"claudeAiOauth\":{...}}"
-  }'
-```
-
-### Patrón de Sincronización de Credenciales de Claude y OpenCode
-
-La capa de vault también contiene una integración OAuth de Claude que:
-
-1. Lee `~/.claude/.credentials.json`
-2. Refresca el token cuando es necesario
-3. Sincroniza el token a un `auth.json` estilo OpenCode
-
-Eso importa porque este bridge puede unificar los flujos de autenticación de Claude CLI y OpenCode en lugar de tratarlos como silos de credenciales separados.
-
-## Puente entre Modelos
-
-El bridge es una capa de enrutamiento opcional manejada por `~/.llm-gateway/bridge.yaml`.
-
-Flujo:
-
-1. Clasificar el prompt en un tipo de tarea.
-2. Resolver un proveedor preferido desde `routes`.
-3. Probar ese proveedor primero.
-4. Recorrer `fallback_order` secuencialmente si falla.
-
-### Tipos de Tareas Soportados
-
-| Tipo de Tarea | Heurística | Ruta Típica |
-|-----------|-----------|---------------|
-| `large-context` | Prompt/contexto muy grande | `gemini-cli` |
-| `code-review` | Palabras clave de review/auditoría/refactor | `claude-cli` |
-| `fast-completion` | Prompt corto | `groq` |
-| `default` | Ninguna heurística coincidió | default configurado |
-
-### Ejemplo de `bridge.yaml`
-
-```yaml
-routes:
-  large-context: gemini-cli
-  code-review: claude-cli
-  fast-completion: groq
-
-default: claude-cli
-
-fallback_order:
-  - claude-cli
-  - gemini-cli
-  - opencode-cli
-  - anthropic
-  - groq
-```
-
-Si el archivo no existe, el bridge queda deshabilitado y se usa el comportamiento normal del router.
-
-### Metadata de Respuesta del Bridge
-
-| Campo | Descripción |
-|-------|-------------|
-| `text` | Texto generado |
-| `provider` | Proveedor que respondió |
-| `model` | Modelo usado |
-| `taskType` | Tipo de tarea clasificado |
-| `fallbackUsed` | Si un proveedor no primario lo manejó |
-| `latencyMs` | Latencia de punta a punta |
-
-## Compresión de Contexto
-
-El `CompressorService` agrega compresión de contexto en segundo plano con cacheo.
-
-### Estrategias
-
-| Estrategia | Cómo Funciona | Buena Para |
-|----------|-------------|----------|
-| `extractive` | Conserva las oraciones mejor puntuadas | texto general |
-| `structural` | Preserva encabezados y estructura de listas | markdown/docs |
-| `token-budget` | Recorta a un presupuesto de tamaño en límites de oración | límites duros de tokens |
-
-### Uso
-
-```typescript
-import { CompressorService } from './context-compression/index.js';
-
-const compressor = new CompressorService({
-  maxCacheSize: 200,
-  workerIntervalMs: 5000,
-  defaultStrategy: 'extractive',
-  defaultRatio: 0.5,
-});
-
-compressor.submit(longContext);
-const compressed = compressor.getCompressed(longContext);
-const immediate = compressor.compressNow(longContext, 'structural');
-compressor.destroy();
-```
-
-### Características Operativas
-
-- Cache LRU para contenido repetido
-- Worker en segundo plano para precómputo no bloqueante
-- Compresión síncrona cuando necesitás el resultado de inmediato
-- Útil para pipelines de prompts donde el contexto en crudo, de otro modo, reventaría los presupuestos de tokens
-
-## Búsqueda Semántica de Código
-
-El subsistema de búsqueda de código expone tres modos de búsqueda a través de MCP:
-
-- **keyword** (por defecto): matching exacto/por prefijo/difuso con índice invertido
-- **vector**: similitud semántica vía embeddings densos
-- **hybrid**: fusión RRF de keyword + BM25 + vector para los mejores resultados
-
-Combina:
-
-- chunking basado en regex
-- búsqueda difusa por trigramas
-- puntuación keyword BM25 (vía MiniSearch)
-- similitud de vectores densos (vía embeddings de transformer)
-- Reciprocal Rank Fusion (RRF) para ranking híbrido
-- seguimiento opcional de imports multi-hop
-
-### Lenguajes Soportados
-
-`DEFAULT_EXTENSIONS` (indexados por defecto) cubre:
-
-`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`, `.go`, `.rs`, `.java`, `.rb`, `.lua`
-
-Existen patrones de chunking dedicados para TypeScript/JavaScript, Python, Go y Rust. Otras extensiones indexadas (`.java`, `.rb`, `.lua`) recurren a los patrones de chunking de la familia TypeScript/C.
-
-### Herramientas de Búsqueda MCP
-
-`index_codebase`:
-
-```json
-{
-  "rootDir": "/path/to/project",
-  "extensions": [".ts", ".js"],
-  "ignorePatterns": ["node_modules", "dist"]
-}
-```
-
-`code_search`:
-
-```json
-{
-  "query": "authentication middleware",
-  "scope": "/path/to/project",
-  "limit": 10,
-  "followImports": true,
-  "mode": "hybrid"
-}
-```
-
-Los resultados devueltos incluyen ruta de archivo, nombre de símbolo, tipo, contenido, números de línea, puntaje y chunks relacionados cuando el seguimiento de imports está habilitado.
-
-### Modos de Búsqueda
-
-| Modo | Descripción | Mejor Para |
-|------|-------------|----------|
-| `keyword` | Matching exacto de tokens, búsqueda por prefijo, fallback difuso por trigramas | Nombres de símbolo conocidos, rápido, sin necesidad de modelo |
-| `vector` | Similitud de coseno sobre embeddings de 384 dimensiones | Consultas conceptuales, sinónimos, relación semántica |
-| `hybrid` | Fusión RRF de keyword + BM25 + vector | Uso general — combina precisión + recall |
-
-El **modo keyword** es el default y no requiere configuración. Puntúa más alto los matches exactos de nombre, luego los matches por prefijo, luego keyword-en-contenido, luego similitud difusa por trigramas.
-
-El **modo vector** usa un modelo de embeddings local (`Xenova/all-MiniLM-L6-v2`, un modelo pequeño de 384 dimensiones). En la primera ejecución el modelo se descarga automáticamente desde HuggingFace y se cachea localmente. La búsqueda vectorial encuentra código semánticamente relacionado incluso cuando las keywords no coinciden.
-
-El **modo hybrid** corre las tres estrategias en paralelo y fusiona los rankings con Reciprocal Rank Fusion (RRF). Los resultados incluyen `rrfScore` (el puntaje fusionado) y `methodCount` (cuántas estrategias encontraron el resultado). Los ítems encontrados por múltiples métodos rankean más alto, dando la mejor cobertura general.
-
-### Modelo de Embeddings
-
-- Modelo: `Xenova/all-MiniLM-L6-v2` (pequeño, 384 dimensiones)
-- Backend: `@xenova/transformers` (runtime ONNX, corre localmente)
-- Primera ejecución: el modelo se descarga automáticamente y se cachea en `~/.cache/huggingface/`
-- Fallback: si el modelo local falla al cargar, el embedder puede recurrir a la API de OpenAI (`text-embedding-3-small`) cuando `OPENAI_API_KEY` está configurada
-
-### Variables de Entorno
-
-| Variable | Default | Descripción |
-|----------|---------|-------------|
-| `EMBEDDER_MODE` | `local` | `local` usa el transformer de Xenova; `api` fuerza la API de OpenAI |
-| `OPENAI_API_KEY` | — | Clave del embedder API de fallback (opcional) |
-| `VOYAGE_API_KEY` | — | Clave alternativa del embedder API (opcional) |
-| `TRANSFORMERS_OFFLINE` | — | Configurar en `1` para usar solo el modelo cacheado, sin descarga |
-
-## Estado Multi-Agente CRDT
-
-La herramienta MCP `shared_state` le da a los agentes una capa de estado compartido libre de conflictos.
-
-### CRDTs Soportados
-
-| Tipo | Semántica de Merge | Buena Para |
-|------|-----------------|----------|
-| `g-counter` | merge de contador máximo por nodo | seguimiento de tokens/requests |
-| `lww-register` | last-writer-wins por timestamp | estado/asignación |
-| `or-set` | conjunto observed-remove | hallazgos o artefactos compartidos |
-
-### Ejemplos de Operaciones
-
-```json
-{ "op": "write", "key": "tokens", "type": "g-counter", "nodeId": "agent-1", "amount": 150 }
-{ "op": "write", "key": "status", "type": "lww-register", "nodeId": "agent-1", "value": "analyzing" }
-{ "op": "write", "key": "findings", "type": "or-set", "nodeId": "agent-1", "action": "add", "element": "Issue in auth.ts:42" }
-{ "op": "read", "key": "findings" }
-{ "op": "snapshot" }
-{ "op": "merge", "snapshot": { "entries": {} } }
-```
-
-Esto es útil cuando múltiples agentes de codificación o review necesitan coordinarse sin locking centralizado.
-
-## Integraciones
-
-### OpenCode
-
-Configurá OpenCode para tratar al gateway como un proveedor compatible con OpenAI.
-
-```json
-{
-  "provider": {
-    "llm-gateway": {
-      "name": "LLM Gateway",
-      "api": "openai",
-      "apiKey": "env:LLM_GATEWAY_TOKEN",
-      "baseURL": "https://llm-gateway.yourdomain.com/v1",
-      "models": {
-        "gateway-anthropic": {
-          "name": "Anthropic via Gateway",
-          "id": "claude-sonnet-4-20250514",
-          "contextWindow": 200000,
-          "maxOutput": 8192
-        },
-        "gateway-groq": {
-          "name": "Groq via Gateway",
-          "id": "llama-3.3-70b-versatile",
-          "contextWindow": 128000,
-          "maxOutput": 4096
-        }
-      }
-    }
-  }
-}
-```
-
-```bash
-export LLM_GATEWAY_TOKEN="your-gateway-auth-token"
-opencode
-```
-
-### GHAGGA
-
-[GHAGGA](https://github.com/JNZader/ghagga) puede usar el bridge como proveedor.
-
-1. Seleccioná `LLM Gateway` en el dashboard de GHAGGA.
-2. Ingresá la URL base del gateway.
-3. Ingresá el bearer token del gateway.
-4. Elegí un modelo.
-
-Modos de review típicos enrutados a través del gateway:
-
-- simple
-- workflow
-- consensus
-
-### Cualquier Herramienta Compatible con OpenAI
-
-Configuración general:
-
-| Configuración | Valor |
-|---------|-------|
-| URL Base | `https://llm-gateway.yourdomain.com/v1` |
-| API Key | tu `LLM_GATEWAY_AUTH_TOKEN` |
-
-Funciona con LangChain, LlamaIndex, Cursor, Continue y cualquier cliente HTTP que pueda llamar a `/v1/chat/completions`.
-
-Ejemplo en LangChain Python:
-
-```python
-from langchain_openai import ChatOpenAI
-
-llm = ChatOpenAI(
-    base_url="https://llm-gateway.yourdomain.com/v1",
-    api_key="your-gateway-token",
-    model="claude-sonnet-4-20250514",
-)
-
-response = llm.invoke("Explain quicksort")
-print(response.content)
-```
-
-Ejemplo en LangChain TypeScript:
-
-```typescript
-import { ChatOpenAI } from '@langchain/openai';
-
-const llm = new ChatOpenAI({
-  configuration: {
-    baseURL: 'https://llm-gateway.yourdomain.com/v1',
-  },
-  apiKey: 'your-gateway-token',
-  model: 'claude-sonnet-4-20250514',
-});
-
-const response = await llm.invoke('Explain quicksort');
-```
-
-## Despliegue con Docker
-
-### Docker Compose
-
-```yaml
-services:
-  llm-gateway:
-    build: .
-    ports:
-      - "3456:3456"
-    volumes:
-      - llm-data:/root/.llm-gateway
-    environment:
-      - LLM_GATEWAY_PORT=3456
-      - LLM_GATEWAY_AUTH_TOKEN=your-secure-token-here
-      - LLM_GATEWAY_MASTER_KEY=your-64-char-hex-key
-volumes:
-  llm-data:
-```
-
-```bash
-docker compose up -d
-```
-
-### Build y Ejecución con Docker
-
-```bash
-docker build -t llm-gateway .
-
-docker run -d \
-  -p 3456:3456 \
-  -v llm-data:/root/.llm-gateway \
-  -e LLM_GATEWAY_AUTH_TOKEN="your-token" \
-  -e LLM_GATEWAY_MASTER_KEY="your-64-char-hex-key" \
-  llm-gateway
-```
-
-### Qué Incluye la Imagen
-
-El Dockerfile actualmente instala:
-
-- `pnpm` 9
-- OpenCode CLI
-- Claude Code CLI
-- Gemini CLI
-- Codex CLI
-- Qwen CLI
-- GitHub Copilot CLI
-
-### Coolify
-
-1. Creá un nuevo servicio apuntando a este repositorio.
-2. Usá el build pack de Dockerfile.
-3. Configurá variables de entorno como `LLM_GATEWAY_PORT`, `LLM_GATEWAY_AUTH_TOKEN` y, opcionalmente, `LLM_GATEWAY_MASTER_KEY`.
-4. Montá un volumen persistente en `/root/.llm-gateway`.
-5. Usá `/health` para los chequeos de salud.
-
-## Servidor MCP
-
-El proyecto corre como servidor MCP stdio por defecto.
-
-### Herramientas MCP Principales
-
-| Herramienta | Descripción |
-|------|-------------|
-| `llm_generate` | Generar texto con enrutamiento de proveedor y fallback |
-| `llm_models` | Listar modelos disponibles |
-| `vault_store`, `vault_list`, `vault_delete` | Gestión de API keys |
-| `vault_store_file`, `vault_list_files`, `vault_delete_file` | Gestión de archivos de autenticación |
-| `code_search`, `index_codebase` | Búsqueda semántica de código |
-| `shared_state` | Estado compartido CRDT |
-| `list_groups`, `create_group`, `delete_group` | Gestión de grupos de proveedores |
-| `usage_summary`, `usage_query` | Inspección de costo y uso |
-| `configure_circuit_breaker`, `circuit_breaker_stats` | Ajuste de control de fallas de proveedores |
-| `discover_models` | Disparar el descubrimiento de modelos enriquecido con HuggingFace |
-| `approval_list`, `approval_approve`, `approval_deny` | Gestión de flujo de aprobación (ver [Flujos de Aprobación](#flujos-de-aprobación)) |
-
-### Herramientas de Conversación PageIndex
-
-Siete herramientas MCP estáticas adicionales (definidas en `src/pageindex/tools.ts`) manejan la paginación de conversaciones largas y la navegación basada en razonamiento sobre el historial de conversación guardado:
-
-| Herramienta | Descripción |
-|------|-------------|
-| `conversation_paginate` | Paginar una conversación guardada |
-| `conversation_get_page` | Obtener una página específica |
-| `conversation_context` | Recuperar contexto alrededor de un punto de la conversación |
-| `conversation_navigate` | Navegar entre páginas/secciones |
-| `conversation_info` | Resumen/metadata de una conversación |
-| `conversation_find_relevant` | Encontrar las páginas más relevantes para una consulta |
-| `conversation_check_compaction` | Verificar si la conversación debería compactarse |
-
-Estas están categorizadas como herramientas `read`, por lo que están disponibles tanto bajo el perfil de seguridad `local-dev` como el `restricted`.
-
-### Configuración de Claude Code
-
-Agregá a `~/.config/claude/mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "llm-bridge": {
-      "command": "mcp-llm-bridge"
-    }
-  }
-}
-```
-
-Para un checkout local del código fuente:
-
-```json
-{
-  "mcpServers": {
-    "llm-bridge": {
-      "command": "npx",
-      "args": ["tsx", "/path/to/mcp-llm-bridge/src/index.ts"]
-    }
-  }
-}
-```
-
-### Configuración de Claude Desktop
-
-Agregá a `~/Library/Application Support/Claude/claude_desktop_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "llm-bridge": {
-      "command": "mcp-llm-bridge"
-    }
-  }
-}
-```
-
-MCP stdio corre localmente y no usa el middleware de bearer-token HTTP.
-
-## Servidores MCP Dinámicos
-
-El bridge soporta la carga de archivos plugin `.mcp-server.js` externos en tiempo de ejecución. Esto te permite extender el conjunto de herramientas sin modificar el código base central.
-
-### Qué Es
-
-Cualquier archivo `.mcp-server.js` colocado en el directorio de plugins se carga al inicio y sus herramientas se registran junto a las herramientas estáticas (30 al momento de escribir esto: 23 herramientas core más 7 herramientas de conversación PageIndex). Los plugins exportan un objeto `McpServerDefinition` (o usan el builder) con herramientas, recursos y prompts.
-
-### Habilitar
-
-Configurá `MCP_DYNAMIC_SERVERS=true`:
-
-```bash
-export MCP_DYNAMIC_SERVERS=true
-export MCP_SERVERS_DIR=./mcp-servers
-```
-
-### Crear un Plugin
-
-Creá un archivo `.mcp-server.js` en el directorio de plugins:
-
-```javascript
-import { McpServerBuilder } from 'mcp-llm-bridge/mcp-builder';
-
-export default new McpServerBuilder()
-  .tool('greet', 'Say hello to someone', { name: { type: 'string' } }, async ({ name }) => {
-    return { content: [{ type: 'text', text: `Hello, ${name}!` }] };
-  })
-  .build();
-```
-
-El builder valida las convenciones de nombres, la completitud del schema y la calidad de la descripción. Las herramientas se registran en el servidor MCP y aparecen en `ListTools`.
-
-### Directorio
-
-El directorio de plugins por defecto es `./mcp-servers`. Se puede sobrescribir con:
-
-```bash
-export MCP_SERVERS_DIR=./my-custom-plugins
-```
-
-### Seguridad
-
-Las herramientas dinámicas se registran con la categoría `read` por defecto. Esto significa que están:
-
-- **Permitidas** bajo los perfiles `local-dev` y `restricted`
-- **Bloqueadas** bajo el perfil `open` (que solo permite herramientas `generate`)
-
-El enforcer aplica el mismo filtrado basado en categorías a las herramientas dinámicas que a las herramientas estáticas.
-
-### Coexistencia con Herramientas Estáticas
-
-Las herramientas estáticas (vault, search, generate, etc.) y las herramientas dinámicas aparecen juntas en la respuesta de `ListTools`. No hay namespacing — los nombres de herramientas deben ser únicos entre ambos conjuntos. El flujo de aprobación y el rate limiting se aplican de forma uniforme a todas las herramientas.
-
-## Configuración
-
-### Variables de Entorno Principales
-
-| Variable | Default | Descripción |
-|----------|---------|-------------|
-| `LLM_GATEWAY_PORT` | `3456` | Puerto del servidor HTTP |
-| `LLM_GATEWAY_DB_PATH` | `~/.llm-gateway/vault.db` | Ruta del vault SQLite |
-| `LLM_GATEWAY_MASTER_KEY` | autogenerada | Clave hex de 64 caracteres, si no se guarda en `~/.llm-gateway/master.key` |
-| `LLM_GATEWAY_AUTH_TOKEN` | sin configurar | Bearer token para rutas HTTP |
-| `LLM_GATEWAY_AUTH_REQUIRED` | sin configurar | Forzar la autenticación on/off explícitamente |
-| `LLM_GATEWAY_SECURITY_PROFILE` | `local-dev` | Perfil de seguridad para la exposición de herramientas MCP |
-
-### Funcionalidades Opcionales en Tiempo de Ejecución
-
-| Variable | Efecto |
-|----------|--------|
-| `FALLBACK_STRATEGY=free-models` | habilita el enrutamiento de fallback a modelos gratuitos |
-| `FREE_MODEL_CATALOG=true` | carga el catálogo de modelos gratuitos al inicio |
-| `LATENCY_ROUTING=true` | habilita el enrutamiento basado en latencia |
-| `MAX_COMPARISON_COST_USD` | limita el gasto del servicio de comparación |
-
-### Prioridad de la Clave Maestra
-
-1. `LLM_GATEWAY_MASTER_KEY`
-2. `~/.llm-gateway/master.key` existente
-3. clave nueva autogenerada, escrita con modo `0600`
-
-Si perdés la clave maestra, las credenciales guardadas quedan irrecuperables. Hacé backup de ella en producción.
-
-### Ruta de Configuración del Bridge
-
-`~/.llm-gateway/bridge.yaml`
-
-Si ese archivo no existe, el enrutamiento del bridge queda deshabilitado.
-
-## Perfiles de Seguridad
-
-Los perfiles de seguridad aplican control de acceso basado en nivel de confianza tanto sobre las herramientas MCP como sobre los endpoints HTTP. Hay tres perfiles incorporados:
-
-| Perfil | Categorías Permitidas | Rate Limit | Sandbox |
-|---------|-------------------|------------|---------|
-| `local-dev` | todas (destructive, read, generate, admin) | ninguno | false |
-| `restricted` | solo read + generate | 100 req / 15 min | false |
-| `open` | solo generate | 10 req / 15 min | false |
-
-### Configuración
-
-Se configura vía variable de entorno:
-
-```bash
-LLM_GATEWAY_SECURITY_PROFILE=restricted
-```
-
-El default es `local-dev` (retrocompatible — sin restricciones).
-
-Cada perfil también trae un flag `sandbox` (default `false`). Hoy este flag se entiende mejor como infraestructura preparada, no como una garantía de ejecución sandboxeada en runtime: está expuesto en el schema del perfil y a través de la API de admin, y el repo incluye un runner de sandbox Docker/proceso bajo `src/sandbox/`, pero el runtime activo todavía no expone herramientas de ejecución sandboxeada ni enruta la ejecución normal de herramientas a través de ese runner. Notá además que el helper recurre a ejecución de proceso plano con timeout cuando Docker no está disponible, así que esto no debería tratarse como contención completa.
-
-### Aplicación HTTP
-
-Bajo `restricted` u `open`, el gateway bloquea los endpoints HTTP destructivos (p. ej., `POST /v1/credentials`) y devuelve:
-
-```json
-{ "error": "Access denied: endpoint blocked by security profile", "code": "SECURITY_PROFILE_DENIED" }
-```
-
-Los endpoints de lectura (`GET /v1/providers`, `GET /v1/models`) siguen abiertos bajo `restricted`.
-
-### Aplicación MCP
-
-Bajo perfiles distintos de `local-dev`, `ListTools` devuelve solo las herramientas en las categorías permitidas. `CallTool` se autoriza antes de la ejecución. El rate limiting se aplica por perfil.
-
-## Flujos de Aprobación
-
-Las herramientas MCP destructivas pueden pausarse para aprobación humana explícita cuando el perfil de seguridad no es `local-dev`.
-
-### Cómo Funciona
-
-1. El cliente llama a una herramienta destructiva (p. ej., `vault_store`).
-2. Si se requiere aprobación, el gateway devuelve un payload `approvalRequired` con un `requestId`.
-3. El administrador revisa las solicitudes pendientes vía `GET /v1/approvals` o la herramienta MCP `approval_list`.
-4. El administrador aprueba o rechaza vía `POST /v1/approvals/:id/approve` o la herramienta MCP `approval_approve`.
-5. La herramienta original se ejecuta solo después de la aprobación.
-
-### Lista de Auto-Aprobación
-
-Las herramientas de solo lectura (`file_read`, `search`, `list`, `vault_list`) evitan la aprobación automáticamente.
-
-### Endpoints HTTP
-
-| Endpoint | Método | Descripción |
-|----------|--------|-------------|
-| `/v1/approvals` | GET | Listar solicitudes de aprobación pendientes |
-| `/v1/approvals/:id/approve` | POST | Aprobar una solicitud |
-| `/v1/approvals/:id/deny` | POST | Rechazar una solicitud |
-
-### Herramientas MCP
-
-| Herramienta | Descripción |
-|------|-------------|
-| `approval_list` | Listar solicitudes pendientes |
-| `approval_approve` | Aprobar por ID de solicitud |
-| `approval_deny` | Rechazar por ID de solicitud |
-
-## Prompt de Tres Partes
-
-El patrón de prompt de tres partes separa los prompts en `system` (rol/restricciones), `context` (datos de fondo) e `instruction` (la tarea en sí). La investigación muestra una mejora medible en la calidad, especialmente con modelos más chicos.
-
-### HTTP API
-
-Tanto `/v1/generate` como `/v1/chat/completions` aceptan los tres campos:
-
-```bash
-curl -X POST http://localhost:3456/v1/generate \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -d '{
-    "system": "You are a code reviewer.",
-    "context": "We use Zod 4 and Hono.",
-    "instruction": "Review this schema for edge cases."
-  }'
-```
-
-El campo plano legacy `prompt` sigue siendo aceptado y se auto-detecta cuando `system`/`context`/`instruction` están ausentes.
-
-### Esquema MCP
-
-La herramienta `llm_generate` expone `system`, `context` e `instruction` como campos opcionales junto al `prompt` legacy:
-
-```json
-{
-  "system": "You are a helpful assistant.",
-  "context": "The project uses TypeScript.",
-  "instruction": "Explain strict mode benefits."
-}
-```
-
-### Habilitar/Deshabilitar
-
-```bash
-OPTIMIZE_MESSAGES_ENABLED=true   # default: true
-```
-
-## Compresión de Salida RTK
-
-La compresión estilo RTK elimina contenido redundante de los resultados de llamadas a herramientas antes de pasarlos a los LLM. Esto ahorra presupuesto de tokens en salidas estructuradas grandes.
-
-### Estrategias
-
-1. **Filter** — elimina campos ruidosos (`created_at`, `id`, `etag`, etc.)
-2. **Group** — fusiona entradas similares repetidas en conteo + muestra
-3. **Truncate** — impone longitud máxima en valores string
-4. **Deduplicate** — elimina entradas de array exactamente duplicadas
-
-### Configuración
-
-```bash
-ENABLE_OUTPUT_COMPRESSION=true   # default: true
-```
-
-### Endpoint de Analíticas
-
-```bash
-curl http://localhost:3456/v1/compression/stats \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-Respuesta:
-
-```json
-{ "totalCalls": 42, "compressedCalls": 42, "avgRatio": 0.65, "totalSavingsChars": 15200 }
-```
-
-## Offloading a LLM Local
-
-Las tareas offloadeables (resumen, formateo, clasificación) pueden enrutarse a runtimes locales (Ollama, LM Studio) en lugar de proveedores cloud, reduciendo el costo de tokens de API en esas tareas determinísticas. (El módulo `src/local-llm/` documenta un objetivo de diseño de 86–95% de ahorro de tokens en tareas de boilerplate; esto es un objetivo de diseño, no un benchmark medido.)
-
-### Variables de Entorno
-
-| Variable | Default | Descripción |
-|----------|---------|-------------|
-| `LOCAL_LLM_ENABLED` | `false` | Habilitar el enrutamiento a LLM local |
-| `OLLAMA_URL` | `http://localhost:11434` | Endpoint de la API de Ollama |
-| `LM_STUDIO_URL` | `http://localhost:1234` | Endpoint de la API de LM Studio |
-
-### Detección
-
-Al inicio, el gateway sondea ambos backends. Los modelos se listan en:
-
-```bash
-curl http://localhost:3456/v1/local/models \
-  -H 'Authorization: Bearer YOUR_TOKEN'
-```
-
-### Fallback
-
-Si el LLM local falla o la tarea no es offloadeable, el gateway recurre automáticamente a los proveedores cloud y emite una métrica.
-
-### Herramienta MCP
-
-| Herramienta | Descripción |
-|------|-------------|
-| `local_llm_generate` | Generar vía LLM local con detección de offload |
-
-## Enrutamiento de Modelos
-
-El enrutamiento de modelos agrega selección de proveedor sensible a la tarea que clasifica cada prompt y lo enruta según reglas configuradas, orden de endpoint preferido, niveles de costo y feedback de calidad observado.
-
-### Qué Hace
-
-- **Clasifica** los prompts entrantes en tipos de tarea de runtime como `code-review`, `large-context`, `fast-completion`, `summarization` y `translation`
-- **Compara** la tarea contra las reglas de enrutamiento definidas en `model-routing.json`
-- **Prueba** los endpoints preferidos en el orden de la regla mientras aplica el límite de costo configurado
-- **Recurre** a endpoints más costosos si la calidad cae por debajo del umbral
-- **Aprende** del feedback — registra éxito/fallo por endpoint+tarea para enrutamiento adaptativo
-
-### Habilitar
-
-```bash
-MODEL_ROUTING_ENABLED=true
-```
-
-Cuando está habilitado, la pila de precedencia queda así:
-
-1. Sticky sessions
-2. Enrutamiento basado en grupos
-3. **ModelRouter** (selección sensible a la tarea)
-4. Offloading a LLM local (solo si ModelRouter está deshabilitado o no encuentra match)
-5. Resolución estándar (match de modelo → preferencia de proveedor → API antes que CLI)
-6. Reordenamiento por latencia
-
-### Configuración
-
-Creá `model-routing.json` en la raíz del proyecto. El gateway lo carga al inicio.
-
-```json
-{
-  "enabled": true,
-  "endpoints": [...],
-  "rules": [...],
-  "defaultEndpoint": "opencode-cli-default",
-  "qualityThreshold": 0.7,
-  "qualityWindowSize": 50
-}
-```
-
-| Campo | Tipo | Descripción |
-|-------|------|-------------|
-| `enabled` | boolean | Si el enrutamiento de modelos está activo |
-| `endpoints` | array | Endpoints de modelo disponibles con nivel de costo y capacidades |
-| `rules` | array | Reglas de enrutamiento tarea-a-endpoint (gana el primer match) |
-| `defaultEndpoint` | string | ID de endpoint de fallback cuando ninguna regla coincide |
-| `qualityThreshold` | number | Tasa mínima de calidad aceptable (0–1) |
-| `qualityWindowSize` | number | Cantidad de requests recientes a rastrear por endpoint+tarea |
-
-**Campos de endpoint:**
-
-| Campo | Tipo | Descripción |
-|-------|------|-------------|
-| `id` | string | Identificador único de endpoint |
-| `providerId` | string | ID de proveedor (p. ej., `anthropic`, `openai`, `opencode-cli`) |
-| `model` | string | ID de modelo para llamadas a la API |
-| `costTier` | string | `free`, `cheap`, `standard`, o `expensive` |
-| `capabilities` | array | Tags de capacidad (p. ej., `chat`, `code`, `reasoning`) |
-| `maxTokens` | number | Ventana de contexto máxima en tokens |
-
-**Campos de regla:**
-
-| Campo | Tipo | Descripción |
-|-------|------|-------------|
-| `id` | string | Identificador único de regla |
-| `taskType` | string | Uno de `large-context`, `code-review`, `fast-completion`, `default`, `boilerplate`, `commit-message`, `format-conversion`, `style-check`, `summarization`, `translation`, `not-offloadable`, o `*` |
-| `preferredEndpoints` | array | Lista ordenada de IDs de endpoint a probar |
-| `maxCostTier` | string | El nivel más costoso permitido para esta tarea |
-| `allowFallback` | boolean | Si recurrir al endpoint por defecto cuando todos los preferidos fallan |
-
-### Ejemplos de Mapeo Tarea-a-Endpoint
-
-| Tipo de Tarea | Endpoints Preferidos | Límite de Costo |
-|-----------|---------------------|----------|
-| `code-review` | Claude Sonnet → GPT-4.1 | `expensive` |
-| `large-context` | Claude Sonnet → GPT-4.1 | `expensive` |
-| `fast-completion` | GPT-4.1-mini → OpenCode CLI | `standard` |
-| `summarization` | GPT-4.1 → Claude Sonnet | `expensive` |
-| `*` (default) | OpenCode CLI → GPT-4.1-mini | `standard` |
-
-### Coexistencia con Offloading a LLM Local
-
-El offloading a LLM local y el enrutamiento de modelos trabajan juntos con una precedencia clara:
-
-- **ModelRouter corre primero.** Si selecciona un endpoint, ese proveedor se promueve al tope de la lista de candidatos.
-- **El offloading a LLM local corre solo cuando ModelRouter está deshabilitado o no encuentra match.** Esto evita conflictos: las reglas de enrutamiento explícitas siempre le ganan al offloading heurístico.
-
-Si querés incluir modelos locales en tu mezcla de enrutamiento, registralos como endpoints con `"costTier": "free"` e incluilos en `preferredEndpoints` de la regla.
-
-### Archivo de Ejemplo
-
-Mirá `model-routing.example.json` en la raíz del repositorio para un template completo con múltiples endpoints y reglas de enrutamiento.
-
-## Auto-Descubrimiento HF
-
-Al inicio (cuando está habilitado), el gateway escanea los backends locales y enriquece los modelos detectados con metadata de HuggingFace (tags, tipo de pipeline, tareas recomendadas).
-
-### Configuración
-
-```bash
-AUTO_DISCOVER_MODELS=true   # default: false
-HF_TOKEN=hf_xxxxxxxxxx       # optional, for private repos
-```
-
-### Endpoint de Administración
-
-Disparar el descubrimiento a demanda:
-
-```bash
-curl -X POST http://localhost:3456/v1/admin/discover \
-  -H 'Authorization: Bearer YOUR_TOKEN' \
-  -H 'Content-Type: application/json' \
-  -d '{ "hfToken": "optional-override" }'
-```
-
-Respuesta:
-
-```json
-{
-  "ok": true,
-  "backendsScanned": ["ollama", "lm-studio"],
-  "models": [...],
-  "enrichedCount": 3,
-  "unenrichedCount": 1
-}
-```
-
-### Cache
-
-La metadata enriquecida se persiste en SQLite (tabla `hf_model_cache`) para que los inicios subsiguientes sean rápidos incluso sin acceso a la API de HF.
-
-## Arquitectura
-
-```text
-Clients (GHAGGA, OpenCode, curl, LangChain, any OpenAI-compatible tool)
-    |
-    |  POST /v1/chat/completions  |  POST /v1/generate  |  MCP stdio
-    v
-+-------------------------------------------------------------------+
-|                    MCP LLM Bridge (Hono + MCP)                    |
-|                                                                   |
-|  HTTP Server                       MCP Server                     |
-|  - /v1/chat/completions            - llm_generate                 |
-|  - /v1/generate                    - vault_*                      |
-|  - /v1/models                      - code_search                  |
-|  - /v1/providers                   - index_codebase               |
-|  - /v1/credentials CRUD            - shared_state                 |
-|  - /v1/files CRUD                  - usage_*                      |
-|  - /v1/groups CRUD                 - circuit_breaker_*            |
-|  - /metrics /health                - group tools                  |
-|  - /v1/compression/stats           - approval_*                   |
-|  - /v1/local/models                - local_llm_generate           |
-|  - /v1/admin/discover              - discover_models               |
-+-------------------------------------------------------------------+
-|  Bridge routing         | Context compression | Code search        |
-|  Provider groups        | Cost tracking       | CRDT state         |
-|  Security profiles      | Approval flows      | Local LLM          |
-|  HF discovery           | Three-part prompt   | Output compression |
-+-------------------------+---------------------+--------------------+
-| Router (model -> provider)       | Vault (AES-256-GCM + SQLite)   |
-+-------------------------+---------------------+--------------------+
-    |                                                  |
-    v                                                  v
-  API providers                                   CLI providers
-  Anthropic, OpenAI, Google, Groq, OpenRouter     OpenCode, Claude,
-                                                   Gemini, Codex, Qwen, Copilot
-```
-
-### Notas de Diseño
-
-- Hono mantiene la capa HTTP chica y rápida.
-- `better-sqlite3` mantiene el vault en un solo archivo y operativamente simple.
-- El modo WAL de SQLite mejora el comportamiento de lectura concurrente.
-- Los proveedores de API se prefieren antes que los proveedores CLI, salvo que la lógica del bridge indique lo contrario.
-- Las escrituras del vault usan semántica de upsert para automatización repetible.
-- Los adaptadores CLI materializan archivos de autenticación en homes temporales y los limpian en bloques `finally`.
-- El enrutamiento del bridge es intencionalmente opcional y manejado por archivo.
-- La búsqueda de código se mantiene en memoria por velocidad y frescura.
-- Los CRDT reducen el dolor de coordinación en workflows de agentes en paralelo.
-
-### Módulos Experimentales
-
-- **`src/acp/`** — Implementación del Agent Client Protocol (`server.ts`, `translator.ts`, `types.ts`).
-  Presente en el repo pero **no conectado al runtime activo**. No hay ruta de import desde `src/index.ts`, ningún transporte ACP HTTP/stdio activo, ni un bridge de ejecución de herramientas MCP en vivo todavía. Tratalo como un prototipo de protocolo probado que todavía necesita un sprint dedicado de integración ACP.
-
-- **`src/sandbox/`** — Runner de sandbox Docker/proceso.
-  El flag `sandbox` ahora existe en los perfiles de seguridad, pero el runtime todavía **no** expone herramientas de ejecución sandboxeada como `execute_code` o `shell_command`. En otras palabras: la infraestructura está preparada, pero la funcionalidad no está completa.
-
-### Sistemas de Sesión
-
-El gateway ahora usa `SessionManager` para ambas preocupaciones de afinidad de sesión:
-
-1. **Sticky sessions del router** (`SessionManager.pinRouterStickySession`) — Fija un `clientId + model` específico a un proveedor/clave con expiración basada en TTL.
-
-2. **Sesiones de grupo/API** (`src/session/session-manager.ts`) — Gestiona la afinidad de sesión para conversaciones multi-turno y métricas del dashboard.
-
-Son separadas por diseño dentro de la misma instancia de manager: la sticky-ness del router maneja la selección de proveedor, mientras que las sesiones de grupo/API manejan la continuidad de la conversación.
-No confundas los dos tipos de entrada.
-
-`GET /v1/admin/sessions` las reporta por separado por esa razón:
-
-- `routerStickySessions` viene de las entradas router-sticky de `SessionManager` y refleja los pins que el Router realmente usa en tiempo de request.
-- `groupSessions` viene de `SessionManager` y refleja las métricas de afinidad de sesión a nivel de grupo.
-- El endpoint incluye una `note` explicando la separación para que el dashboard no dé a entender un único pool de sesión compartido.
-
-## Seguridad
-
-- Cifrado AES-256-GCM para claves y archivos de autenticación guardados
-- comparación de bearer-token de tiempo constante
-- archivo de clave maestra guardado con modo `0600`
-- directorio de configuración creado con modo `0700`
-- las credenciales nunca se devuelven en crudo desde los endpoints de listado
-- los archivos de autenticación temporales se limpian después de las invocaciones CLI
-- requisito de token de autenticación de mínimo 32 caracteres
-- endpoint `/health` público para monitoreo seguro
-
-## Desarrollo
-
-```bash
-pnpm run dev
-pnpm run serve
-pnpm run start
-pnpm test
-pnpm run typecheck
+# O compilar dist/index.js (también copia las migraciones SQL)
 pnpm run build
 ```
 
-### Scripts
+Guardar una API key cifrada y ejecutar una generación:
 
-| Script | Comando | Descripción |
-|--------|---------|-------------|
-| `start` | `tsx src/index.ts` | modo MCP stdio |
-| `dev` | `tsx watch src/index.ts` | desarrollo local |
-| `serve` | `tsx src/index.ts serve` | servidor HTTP y dashboard |
-| `test` | `node --import tsx --import ./test/setup/inject-require.mjs --test test/*.test.ts test/**/*.test.ts` | suite de tests |
-| `build` | `tsup src/index.ts --format esm --dts` | build de producción |
-| `typecheck` | `tsc --noEmit` | chequeo de TypeScript |
+```bash
+curl -X POST http://localhost:3456/v1/credentials \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"anthropic","apiKey":"sk-ant-..."}'
 
-### Requisitos
+curl -X POST http://localhost:3456/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Explain quicksort in one paragraph"}'
+```
 
-- Node.js 22+
-- pnpm 9+
+Cuando `LLM_GATEWAY_AUTH_TOKEN` (mínimo 32 caracteres) está definido, incluí `Authorization: Bearer <token>` (o `x-api-key: <token>` en clientes con formato Anthropic) en rutas protegidas. `GET /health` siempre permanece público.
 
-## Licencia
+### Registro en Claude Code (MCP o Gateway Anthropic)
 
-MIT, como se declara en `package.json` (`"license": "MIT"`). Nota: todavía no se ha incluido en el repositorio un archivo `LICENSE` independiente.
+```bash
+pnpm run build
+
+# Registrar dist/index.js compilado como servidor MCP stdio (sin efectos en el vault)
+node dist/index.js setup-claude-code
+
+# Previsualizar variables para enrutar Claude Code CLI por /v1/messages (usar --apply para aplicar)
+node dist/index.js setup-gateway
+```
+
+### Docker / GHCR
+
+Ejecutar la imagen publicada (construida por `.github/workflows/docker.yml`) o compilar localmente:
+
+```bash
+docker run -d \
+  -p 3456:3456 \
+  -v llm-data:/home/node/.llm-gateway \
+  -e LLM_GATEWAY_PORT=3456 \
+  -e LLM_GATEWAY_AUTH_TOKEN="your-min-32-char-secret-token-here" \
+  -e LLM_GATEWAY_MASTER_KEY="your-64-char-hex-master-key" \
+  ghcr.io/jnzader/mcp-llm-bridge:latest
+```
+
+El `Dockerfile` utiliza un build en dos etapas sobre `node:22-slim` con `pnpm@12`, ejecuta como `USER node`, compila `dashboard/` en `docs/` e instala las CLIs de OpenCode, Claude Code, Gemini CLI, Codex, Qwen y Copilot. El adaptador `antigravity-cli` ejecuta el comando `agy`, que no viene incluido en la imagen.
+
+### Endpoints HTTP Principales y Herramientas MCP
+
+<details>
+<summary><strong>Endpoints HTTP Principales (64 rutas totales en <code>src/server/</code>)</strong></summary>
+
+| Área | Endpoints |
+|------|-----------|
+| Generación y Chat | `POST /v1/generate`, `POST /v1/chat/completions`, `POST /v1/messages` |
+| Descubrimiento y Metadata | `GET /v1/models`, `GET /v1/providers`, `GET /v1/latency`, `GET /v1/local/models`, `GET /v1/balancer/strategies` |
+| Vault Cifrado | `GET/POST /v1/credentials`, `DELETE /v1/credentials/:id`, `GET/POST /v1/files`, `DELETE /v1/files/:id` |
+| Enrutamiento y Resiliencia | `GET/POST /v1/groups`, `PUT/DELETE /v1/groups/:id`, `GET/PUT /v1/circuit-breaker/config`, `GET /v1/circuit-breaker/stats` |
+| Comparación y Aprobaciones | `POST /v1/compare`, `GET /v1/compare/history`, `GET /v1/approvals`, `POST /v1/approvals/:id/approve\|deny` |
+| Costo, Uso y Observabilidad | `GET /health`, `GET /metrics`, `GET /v1/usage`, `GET /v1/usage/summary`, `GET /v1/cost/estimate`, `GET /v1/cost/models`, `GET /v1/analytics`, `GET /v1/logs`, `GET /v1/compression/stats`, `GET /v1/tools/catalog`, `GET /v1/tools/search` |
+| Auth y Administración | `GET /`, `GET /auth/github`, `GET /auth/github/callback`, `/v1/admin/*` (overview, proveedores, salud, sesiones, perfiles, API keys, sync de modelos/precios, descubrimiento HF, reset de circuit breaker) |
+
+</details>
+
+<details>
+<summary><strong>Herramientas MCP Estáticas (30 en total: 23 core + 7 PageIndex)</strong></summary>
+
+- **Generación y Descubrimiento:** `llm_generate`, `llm_models`, `local_llm_generate`, `discover_models`
+- **Vault Cifrado:** `vault_store`, `vault_list`, `vault_delete`, `vault_store_file`, `vault_list_files`, `vault_delete_file`
+- **Grupos, Breakers y Uso:** `list_groups`, `create_group`, `delete_group`, `configure_circuit_breaker`, `circuit_breaker_stats`, `usage_summary`, `usage_query`
+- **Búsqueda de Código y Estado Multi-Agente:** `index_codebase`, `code_search`, `shared_state`
+- **Aprobaciones:** `approval_list`, `approval_approve`, `approval_deny`
+- **Herramientas de Conversación PageIndex:** `conversation_paginate`, `conversation_get_page`, `conversation_context`, `conversation_navigate`, `conversation_info`, `conversation_find_relevant`, `conversation_check_compaction`
+
+Los plugins dinámicos (`.mcp-server.js` en `MCP_SERVERS_DIR` cuando `MCP_DYNAMIC_SERVERS=true`) importan `McpServerBuilder` desde el módulo del repositorio (`../src/mcp-builder/index.js`; ver [`mcp-servers/example.mcp-server.js`](mcp-servers/example.mcp-server.js)) y reciben por defecto la categoría de seguridad `read`.
+
+Los plugins importan `McpServerBuilder` mediante una ruta relativa desde el checkout fuente, porque el paquete no exporta un subpath `mcp-builder`.
+
+</details>
+
+<details>
+<summary><strong>Variables de Entorno Principales (ver <code>.env.example</code> para la lista completa)</strong></summary>
+
+| Variable | Valor por Defecto | Propósito |
+|----------|-------------------|-----------|
+| `LLM_GATEWAY_PORT` | `3456` | Puerto del servidor HTTP |
+| `LLM_GATEWAY_DB_PATH` | `~/.llm-gateway/vault.db` | Ruta del vault SQLite |
+| `LLM_GATEWAY_MASTER_KEY` | autogenerada (`~/.llm-gateway/master.key`) | Clave maestra hex de 64 caracteres para AES-256-GCM |
+| `LLM_GATEWAY_AUTH_TOKEN` | sin definir | Token Bearer / `x-api-key` (mínimo 32 caracteres; obligatorio en `NODE_ENV=production`) |
+| `LLM_GATEWAY_AUTH_REQUIRED` | sin definir | Forzar explícitamente autenticación en `true` o `false` |
+| `LLM_GATEWAY_SECURITY_PROFILE` | `local-dev` | `local-dev`, `restricted` u `open` |
+| `ADMIN_TOKEN` | fallback a `LLM_GATEWAY_AUTH_TOKEN` | Token estático de administración para `/v1/admin/*` |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` / `GITHUB_OAUTH_SECRET` / `GITHUB_ALLOWED_USERS` | sin definir | Login opcional por GitHub OAuth para el dashboard |
+| `MODEL_ROUTING_ENABLED` | `false` | Habilitar enrutamiento por tarea vía `model-routing.json` |
+| `LOCAL_LLM_ENABLED` / `OLLAMA_URL` / `LM_STUDIO_URL` | `false` / `localhost:11434` / `localhost:1234` | Detección y offloading a LLM local |
+| `AUTO_DISCOVER_MODELS` / `HF_TOKEN` | `false` / sin definir | Enriquecimiento con metadata de HuggingFace para modelos locales |
+| `OPTIMIZE_MESSAGES_ENABLED` / `ENABLE_OUTPUT_COMPRESSION` | `true` / `true` | Optimización de prompt de tres partes y compresión de salida RTK |
+| `MCP_DYNAMIC_SERVERS` / `MCP_SERVERS_DIR` | `false` / `./mcp-servers` | Carga dinámica de plugins `.mcp-server.js` |
+| `FALLBACK_STRATEGY` / `FREE_MODEL_CATALOG` / `LATENCY_ROUTING` | sin definir | Fallback a modelos gratuitos y enrutamiento por latencia |
+| `TRUSTED_PROXY_IPS` | sin definir | IPs de reverse proxy confiables para `X-Forwarded-For` / `X-Real-IP` en rate limiting |
+
+</details>
+
+### Scripts de Desarrollo (`package.json`)
+
+`pnpm start` (MCP stdio), `pnpm run dev` (modo watch), `pnpm run serve` (gateway HTTP), `pnpm test` (backend, `node:test`), `pnpm run build` (`tsup`) y `pnpm run typecheck`. Dashboard (en `dashboard/`): `pnpm run dev`, `pnpm run build`, `pnpm run lint`, `pnpm test` (Vitest).
+
+## Límites
+
+- **Modelo de amenazas de un solo inquilino:** Pensado para uso local y despliegues propios de un solo inquilino, no para exposición SaaS multi-inquilino no confiable. Ver [`docs/audit/README.md`](docs/audit/README.md) para los hallazgos registrados de seguridad y preparación para producción (incluyendo vinculación de alcance por inquilino y comportamiento por defecto de rutas admin sin tokens configurados).
+- **Módulos experimentales o incompletos:**
+  - `src/acp/` (Agent Client Protocol) existe como prototipo probado y **no** está conectado a `src/index.ts` ni a ningún transporte activo.
+  - `src/sandbox/` provee un runner Docker/proceso y un flag `sandbox` en perfiles de seguridad, pero el runtime no expone herramientas de ejecución sandboxeada y el helper recurre a ejecución de proceso en el host cuando Docker no está disponible.
+- **Dashboards duales sin paridad completa:** El shell integrado en `GET /` cubre la gestión local de credenciales/archivos de autenticación y prompts de prueba, mientras que la app React en `dashboard/` se orienta a vistas de administración y observabilidad.
+- **Alcance del contrato de API:** `/v1/chat/completions` y `/v1/messages` cubren un subconjunto práctico de compatibilidad y no la especificación completa de OpenAI/Anthropic; todavía no existe un esquema OpenAPI versionado ni suite de conformidad con SDKs oficiales.
+
+## Enlaces
+
+[Repositorio](https://github.com/JNZader/mcp-llm-bridge) · [Dashboard alojado](https://gateway.javierzader.com) · [Dashboard en GitHub Pages](https://jnzader.github.io/mcp-llm-bridge/) · [Imagen en GHCR](https://github.com/JNZader/mcp-llm-bridge/pkgs/container/mcp-llm-bridge) · [Workflow de CI](https://github.com/JNZader/mcp-llm-bridge/actions/workflows/ci.yml)
+
+Documentación: [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/audit/README.md`](docs/audit/README.md) · [`.env.example`](.env.example) · [`model-routing.example.json`](model-routing.example.json)
+
+Licencia: [MIT](LICENSE)
